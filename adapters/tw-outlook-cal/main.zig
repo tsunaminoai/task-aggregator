@@ -1,5 +1,6 @@
 const std = @import("std");
 const tw = @import("twsync");
+const Io = std.Io;
 
 const VERSION = "0.1.0";
 const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
@@ -24,20 +25,17 @@ fn printVersion(writer: *std.Io.Writer) !void {
     try writer.print("{s}\n", .{VERSION});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var bw: [65536]u8 = undefined;
-    var stdout_fw = std.fs.File.stdout().writer(&bw);
+    var stdout_fw = Io.File.stdout().writer(io, &bw);
     const stdout = &stdout_fw.interface;
 
     var ebw: [4096]u8 = undefined;
-    var stderr_fw = std.fs.File.stderr().writer(&ebw);
+    var stderr_fw = Io.File.stderr().writer(io, &ebw);
     const stderr = &stderr_fw.interface;
 
     if (args.len >= 2) {
@@ -53,7 +51,7 @@ pub fn main() !void {
         }
     }
 
-    run(allocator, args, stdout, stderr) catch |err| {
+    run(gpa, init.io, init.environ_map, args, stdout, stderr) catch |err| {
         stderr.print("tw-outlook-cal: error: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
         std.process.exit(1);
@@ -68,16 +66,19 @@ const TokenData = struct {
     expires_at: i64 = 0,
 };
 
-fn getTokenFilePath(allocator: std.mem.Allocator) ![]u8 {
-    if (std.posix.getenv("MSTODO_TOKEN_FILE")) |p| return allocator.dupe(u8, p);
-    const home = std.posix.getenv("HOME") orelse "/tmp";
+fn getTokenFilePath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
+    if (env.get("MSTODO_TOKEN_FILE")) |p| return allocator.dupe(u8, p);
+    const home = env.get("HOME") orelse "/tmp";
     return std.fmt.allocPrint(allocator, "{s}/.config/tw-mstodo/token.json", .{home});
 }
 
-fn loadToken(allocator: std.mem.Allocator, path: []const u8) !TokenData {
-    const file = try std.fs.openFileAbsolute(path, .{});
-    defer file.close();
-    const content = try file.readToEndAlloc(allocator, 64 * 1024);
+fn loadToken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !TokenData {
+    const content = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        allocator,
+        .limited(64 * 1024),
+    );
     defer allocator.free(content);
     const parsed = try std.json.parseFromSlice(TokenData, allocator, content, .{
         .ignore_unknown_fields = true,
@@ -99,6 +100,8 @@ fn freeToken(allocator: std.mem.Allocator, token: *TokenData) void {
 
 fn run(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -117,10 +120,10 @@ fn run(
         }
     }
 
-    const token_path = try getTokenFilePath(allocator);
+    const token_path = try getTokenFilePath(allocator, env);
     defer allocator.free(token_path);
 
-    var token = loadToken(allocator, token_path) catch {
+    var token = loadToken(io, allocator, token_path) catch {
         try stderr.print("tw-outlook-cal: no token found, run: tw-mstodo --auth\n", .{});
         return error.NoToken;
     };
@@ -129,11 +132,11 @@ fn run(
     const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token.access_token});
     defer allocator.free(auth_header);
 
-    var client = std.http.Client{ .allocator = allocator };
+    var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
 
     // Build ISO 8601 start/end datetimes from current timestamp
-    const now = std.time.timestamp();
+    const now = std.Io.Timestamp.now(io, .real).toSeconds();
     const end_secs = now + @as(i64, days) * 86400;
 
     const start_ts = tw.formatTimestamp(now);
@@ -174,7 +177,7 @@ fn run(
         };
 
         for (parsed.value.value) |event| {
-            try emitEvent(allocator, event, stdout, stderr);
+            try emitEvent(allocator, io, event, stdout, stderr);
         }
 
         next_url = if (parsed.value.@"@odata.nextLink") |nl|
@@ -198,11 +201,12 @@ const CalendarEvent = struct {
 
 fn emitEvent(
     allocator: std.mem.Allocator,
+    io: std.Io,
     event: CalendarEvent,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, event.id) catch |err| {
+    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, event.id) catch |err| {
         stderr.print("tw-outlook-cal: dedup error: {s}\n", .{@errorName(err)}) catch {};
         return;
     };

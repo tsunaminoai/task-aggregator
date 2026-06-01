@@ -1,5 +1,6 @@
 const std = @import("std");
 const tw = @import("twsync");
+const Io = std.Io;
 
 const VERSION = "0.1.0";
 
@@ -23,20 +24,17 @@ fn printVersion(writer: *std.Io.Writer) !void {
     try writer.print("{s}\n", .{VERSION});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var bw: [65536]u8 = undefined;
-    var stdout_fw = std.fs.File.stdout().writer(&bw);
+    var stdout_fw = Io.File.stdout().writer(io, &bw);
     const stdout = &stdout_fw.interface;
 
     var ebw: [4096]u8 = undefined;
-    var stderr_fw = std.fs.File.stderr().writer(&ebw);
+    var stderr_fw = Io.File.stderr().writer(io, &ebw);
     const stderr = &stderr_fw.interface;
 
     if (args.len >= 2) {
@@ -52,7 +50,7 @@ pub fn main() !void {
         }
     }
 
-    run(allocator, args, stdout, stderr) catch |err| {
+    run(gpa, init.io, init.environ_map, args, stdout, stderr) catch |err| {
         stderr.print("tw-ninja: error: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
         std.process.exit(1);
@@ -62,17 +60,19 @@ pub fn main() !void {
 
 fn run(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const token = std.posix.getenv("NINJA_TOKEN") orelse {
+    const token = env.get("NINJA_TOKEN") orelse {
         try stderr.print("tw-ninja: NINJA_TOKEN environment variable is required\n", .{});
         return error.MissingToken;
     };
-    const raw_url = std.posix.getenv("NINJA_URL") orelse "https://invoicing.co";
+    const raw_url = env.get("NINJA_URL") orelse "https://invoicing.co";
     // Strip trailing slash
-    const base_url = std.mem.trimRight(u8, raw_url, "/");
+    const base_url = std.mem.trimEnd(u8, raw_url, "/");
 
     var project_filter: ?[]const u8 = null;
     var client_filter: ?[]const u8 = null;
@@ -96,7 +96,7 @@ fn run(
     const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token});
     defer allocator.free(auth_header);
 
-    var client = std.http.Client{ .allocator = allocator };
+    var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
 
     // Handle --complete writeback
@@ -165,7 +165,7 @@ fn run(
                 } else continue;
             }
 
-            try emitNinjaTask(allocator, task_raw, stdout, stderr);
+            try emitNinjaTask(allocator, io, task_raw, stdout, stderr);
         }
     }
 }
@@ -181,11 +181,12 @@ const NinjaTaskRaw = struct {
 
 fn emitNinjaTask(
     allocator: std.mem.Allocator,
+    io: std.Io,
     task_raw: NinjaTaskRaw,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, task_raw.id) catch |err| {
+    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, task_raw.id) catch |err| {
         stderr.print("tw-ninja: dedup error for {s}: {s}\n", .{ task_raw.id, @errorName(err) }) catch {};
         return;
     };
@@ -204,7 +205,7 @@ fn emitNinjaTask(
     defer if (annotations) |a| allocator.free(a);
     if (task_raw.client) |c| {
         if (c.display_name) |cn| {
-            const entry_ts = tw.formatTimestamp(std.time.timestamp());
+            const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
             const entry_str = try allocator.dupe(u8, &entry_ts);
             defer allocator.free(entry_str);
             const ann_desc = try std.fmt.allocPrint(allocator, "Client: {s}", .{cn});

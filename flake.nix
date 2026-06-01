@@ -10,13 +10,11 @@
   outputs = { self, nixpkgs, flake-utils, zig2nix, ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs   = import nixpkgs { inherit system; };
+        pkgs = import nixpkgs { inherit system; };
 
-        # Try zig2nix first; fall back to pkgs.zig_0_16 if 0.16.0 is not yet exposed.
-        zigEnv = zig2nix.outputs.zigEnv.${system};
-        zig    = if (zigEnv.zig ? "0.16.0")
-                 then zigEnv.zig."0.16.0"
-                 else pkgs.zig_0_16;
+        # zig2nix exposes packages as flat names: zig-0_16_0, zls-0_16_0, etc.
+        zig = zig2nix.packages.${system}."zig-0_16_0";
+        zls = zig2nix.packages.${system}."zls-0_16_0";
 
         adapters = [ "tw-gh" "tw-mstodo" "tw-outlook-cal" "tw-reminders" "tw-ninja" ];
 
@@ -24,12 +22,9 @@
           pname   = name;
           version = "0.1.0";
           src     = ./.;
-          nativeBuildInputs = [
-            (if (zigEnv.zig ? "0.16.0") then zig.hook else pkgs.zig_0_16.hook)
-            pkgs.git
-          ];
+          nativeBuildInputs = [ zig.hook pkgs.git ];
           zigBuildFlags = [ "-Dtool=${name}" ];
-          # Zig needs a writable global cache dir during the build
+          # Zig needs a writable global cache dir during the Nix sandbox build
           preBuild = ''
             export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)
           '';
@@ -60,7 +55,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             zig
-            pkgs.zls
+            zls
             pkgs.taskwarrior3
             pkgs.jq
             pkgs.gh

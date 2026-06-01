@@ -1,5 +1,6 @@
 const std = @import("std");
 const tw = @import("twsync");
+const Io = std.Io;
 
 const VERSION = "0.1.0";
 
@@ -27,21 +28,17 @@ fn printVersion(writer: *std.Io.Writer) !void {
     try writer.print("{s}\n", .{VERSION});
 }
 
-pub fn main() !void {
-    // GPA: no libc dep needed; arena for per-request memory managed separately.
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var bw: [65536]u8 = undefined;
-    var stdout_fw = std.fs.File.stdout().writer(&bw);
+    var stdout_fw = Io.File.stdout().writer(io, &bw);
     const stdout = &stdout_fw.interface;
 
     var ebw: [4096]u8 = undefined;
-    var stderr_fw = std.fs.File.stderr().writer(&ebw);
+    var stderr_fw = Io.File.stderr().writer(io, &ebw);
     const stderr = &stderr_fw.interface;
 
     if (args.len >= 2) {
@@ -57,7 +54,7 @@ pub fn main() !void {
         }
     }
 
-    run(allocator, args, stdout, stderr) catch |err| {
+    run(gpa, init.io, init.environ_map, args, stdout, stderr) catch |err| {
         stderr.print("tw-gh: error: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
         std.process.exit(1);
@@ -77,15 +74,17 @@ const Opts = struct {
 
 fn run(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const token = std.posix.getenv("GH_TOKEN") orelse {
+    const token = env.get("GH_TOKEN") orelse {
         try stderr.print("tw-gh: GH_TOKEN environment variable is required\n", .{});
         return error.MissingToken;
     };
-    const api_url = std.posix.getenv("GH_API_URL") orelse "https://api.github.com";
+    const api_url = env.get("GH_API_URL") orelse "https://api.github.com";
 
     var opts = Opts{
         .orgs = .empty,
@@ -126,7 +125,7 @@ fn run(
     const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token});
     defer allocator.free(auth_header);
 
-    var client = std.http.Client{ .allocator = allocator };
+    var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
 
     // Fetch repos for each org
@@ -156,7 +155,7 @@ fn run(
             };
             for (repos) |repo| {
                 const project = opts.project orelse org;
-                try fetchIssues(allocator, &client, api_url, auth_header, repo, project, &opts, stdout, stderr);
+                try fetchIssues(allocator, io, &client, api_url, auth_header, repo, project, &opts, stdout, stderr);
             }
             page_url = result.link_next;
         }
@@ -170,7 +169,7 @@ fn run(
             }
             break :blk repo_spec;
         };
-        try fetchIssues(allocator, &client, api_url, auth_header, repo_spec, project, &opts, stdout, stderr);
+        try fetchIssues(allocator, io, &client, api_url, auth_header, repo_spec, project, &opts, stdout, stderr);
     }
 }
 
@@ -203,6 +202,7 @@ const GithubIssue = struct {
 
 fn fetchIssues(
     allocator: std.mem.Allocator,
+    io: std.Io,
     client: *std.http.Client,
     api_url: []const u8,
     auth_header: []const u8,
@@ -240,7 +240,7 @@ fn fetchIssues(
         // Check rate limit
         if (result.rate_remaining != null and result.rate_remaining.? < 10) {
             try stderr.print("tw-gh: rate limit low, sleeping 60s\n", .{});
-            std.Thread.sleep(60 * std.time.ns_per_s);
+            try std.Io.sleep(io, .{ .nanoseconds = 60 * std.time.ns_per_s }, .real);
         }
 
         if (result.status != .ok) {
@@ -276,7 +276,7 @@ fn fetchIssues(
                 }
                 if (!matched) continue;
             }
-            try emitIssue(allocator, issue, repo, project, stdout, stderr);
+            try emitIssue(allocator, io, issue, repo, project, stdout, stderr);
         }
         page_url = result.link_next;
     }
@@ -284,6 +284,7 @@ fn fetchIssues(
 
 fn emitIssue(
     allocator: std.mem.Allocator,
+    io: std.Io,
     issue: GithubIssue,
     repo: []const u8,
     project: []const u8,
@@ -293,7 +294,7 @@ fn emitIssue(
     const source_id = try std.fmt.allocPrint(allocator, "{s}#{d}", .{ repo, issue.number });
     defer allocator.free(source_id);
 
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, source_id) catch |err| {
+    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, source_id) catch |err| {
         try stderr.print("tw-gh: dedup error for {s}: {s}\n", .{ source_id, @errorName(err) });
         return;
     };
@@ -316,7 +317,7 @@ fn emitIssue(
     const body_text = issue.body orelse "";
     if (body_text.len > 0) {
         const snippet = body_text[0..@min(body_text.len, 200)];
-        const entry_ts = tw.formatTimestamp(std.time.timestamp());
+        const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
         const entry_str = try allocator.dupe(u8, &entry_ts);
         defer allocator.free(entry_str);
         const ann_slice = try allocator.alloc(tw.Annotation, 1);

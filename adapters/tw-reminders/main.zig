@@ -1,6 +1,7 @@
 const std = @import("std");
 const tw = @import("twsync");
 const builtin = @import("builtin");
+const Io = std.Io;
 
 const VERSION = "0.1.0";
 
@@ -22,20 +23,17 @@ fn printVersion(writer: *std.Io.Writer) !void {
     try writer.print("{s}\n", .{VERSION});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var bw: [65536]u8 = undefined;
-    var stdout_fw = std.fs.File.stdout().writer(&bw);
+    var stdout_fw = Io.File.stdout().writer(io, &bw);
     const stdout = &stdout_fw.interface;
 
     var ebw: [4096]u8 = undefined;
-    var stderr_fw = std.fs.File.stderr().writer(&ebw);
+    var stderr_fw = Io.File.stderr().writer(io, &ebw);
     const stderr = &stderr_fw.interface;
 
     // --help/--version always work, even on non-Darwin
@@ -62,7 +60,7 @@ pub fn main() !void {
         return;
     }
 
-    run(allocator, args, stdout, stderr) catch |err| {
+    run(gpa, init.io, init.environ_map, args, stdout, stderr) catch |err| {
         stderr.print("tw-reminders: error: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
         std.process.exit(1);
@@ -72,10 +70,13 @@ pub fn main() !void {
 
 fn run(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
+    _ = env; // tw-reminders has no env var dependencies
     var list_filter: ?[]const u8 = null;
     var complete_id: ?[]const u8 = null;
 
@@ -92,14 +93,14 @@ fn run(
     }
 
     if (complete_id) |id| {
-        try markCompleteRemctl(allocator, id, stderr);
+        try markCompleteRemctl(allocator, io, id, stderr);
         return;
     }
 
     // Try remctl first, fall back to osascript
-    fetchReminders(allocator, list_filter, stdout, stderr) catch |err| {
+    fetchReminders(allocator, io, list_filter, stdout, stderr) catch |err| {
         try stderr.print("tw-reminders: remctl failed ({s}), trying osascript fallback\n", .{@errorName(err)});
-        try fetchRemindersAppleScript(allocator, list_filter, stdout, stderr);
+        try fetchRemindersAppleScript(allocator, io, list_filter, stdout, stderr);
     };
 }
 
@@ -118,12 +119,13 @@ const RemctlList = struct {
 
 fn fetchReminders(
     allocator: std.mem.Allocator,
+    io: std.Io,
     list_filter: ?[]const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
     // Get list of reminder lists via remctl
-    var lists_out = try runRemctl(allocator, &.{ "remctl", "list", "--format", "json" });
+    var lists_out = try runRemctl(allocator, io, &.{ "remctl", "list", "--format", "json" });
     defer {
         lists_out.stdout.deinit(allocator);
         lists_out.stderr.deinit(allocator);
@@ -154,7 +156,7 @@ fn fetchReminders(
             }
             if (!found) continue;
         }
-        try fetchListReminders(allocator, lst.name, stdout, stderr);
+        try fetchListReminders(allocator, io, lst.name, stdout, stderr);
     }
 }
 
@@ -164,32 +166,52 @@ const RemctlOutput = struct {
     term: std.process.Child.Term,
 };
 
-fn runRemctl(allocator: std.mem.Allocator, argv: []const []const u8) !RemctlOutput {
-    var child = std.process.Child.init(argv, allocator);
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-
-    child.spawn() catch |err| switch (err) {
-        error.FileNotFound => {
-            return error.RemctlNotFound;
-        },
+fn runRemctl(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !RemctlOutput {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.RemctlNotFound,
         else => return err,
     };
 
-    var stdout: std.ArrayList(u8) = .empty;
+    // Read stdout
+    var stdout_out: std.ArrayList(u8) = .empty;
+    if (child.stdout) |stdout_file| {
+        var read_buf: [4096]u8 = undefined;
+        var reader = stdout_file.reader(io, &read_buf);
+        var aw = std.Io.Writer.Allocating.init(allocator);
+        defer aw.deinit();
+        _ = try reader.interface.streamRemaining(&aw.writer);
+        var body_list = aw.toArrayList();
+        defer body_list.deinit(allocator);
+        try stdout_out.appendSlice(allocator, body_list.items);
+    }
+    // Drain stderr
     var stderr_out: std.ArrayList(u8) = .empty;
-    try child.collectOutput(allocator, &stdout, &stderr_out, 4 * 1024 * 1024);
-    const term = try child.wait();
-    return .{ .stdout = stdout, .stderr = stderr_out, .term = term };
+    if (child.stderr) |stderr_file| {
+        var read_buf: [4096]u8 = undefined;
+        var reader = stderr_file.reader(io, &read_buf);
+        var aw = std.Io.Writer.Allocating.init(allocator);
+        defer aw.deinit();
+        _ = try reader.interface.streamRemaining(&aw.writer);
+        var body_list = aw.toArrayList();
+        defer body_list.deinit(allocator);
+        try stderr_out.appendSlice(allocator, body_list.items);
+    }
+    const term = try child.wait(io);
+    return .{ .stdout = stdout_out, .stderr = stderr_out, .term = term };
 }
 
 fn fetchListReminders(
     allocator: std.mem.Allocator,
+    io: std.Io,
     list_name: []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    var out = try runRemctl(allocator, &.{ "remctl", "tasks", list_name, "--format", "json", "--pending" });
+    var out = try runRemctl(allocator, io, &.{ "remctl", "tasks", list_name, "--format", "json", "--pending" });
     defer {
         out.stdout.deinit(allocator);
         out.stderr.deinit(allocator);
@@ -207,18 +229,19 @@ fn fetchListReminders(
     };
 
     for (reminders.value) |rem| {
-        try emitReminder(allocator, rem, list_name, stdout, stderr);
+        try emitReminder(allocator, io, rem, list_name, stdout, stderr);
     }
 }
 
 fn emitReminder(
     allocator: std.mem.Allocator,
+    io: std.Io,
     rem: RemctlReminder,
     list_name: []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, rem.id) catch |err| {
+    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, rem.id) catch |err| {
         stderr.print("tw-reminders: dedup error: {s}\n", .{@errorName(err)}) catch {};
         return;
     };
@@ -238,7 +261,7 @@ fn emitReminder(
     defer if (annotations) |a| allocator.free(a);
     if (rem.notes) |notes| {
         if (notes.len > 0) {
-            const entry_ts = tw.formatTimestamp(std.time.timestamp());
+            const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
             const entry_str = try allocator.dupe(u8, &entry_ts);
             defer allocator.free(entry_str);
             const ann = try allocator.alloc(tw.Annotation, 1);
@@ -263,10 +286,11 @@ fn emitReminder(
 
 fn markCompleteRemctl(
     allocator: std.mem.Allocator,
+    io: std.Io,
     id: []const u8,
     stderr: *std.Io.Writer,
 ) !void {
-    var out = try runRemctl(allocator, &.{ "remctl", "complete", id });
+    var out = try runRemctl(allocator, io, &.{ "remctl", "complete", id });
     defer {
         out.stdout.deinit(allocator);
         out.stderr.deinit(allocator);
@@ -280,6 +304,7 @@ fn markCompleteRemctl(
 /// Output format is unstructured; we do basic line parsing.
 fn fetchRemindersAppleScript(
     allocator: std.mem.Allocator,
+    io: std.Io,
     list_filter: ?[]const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -295,7 +320,7 @@ fn fetchRemindersAppleScript(
         \\  return output
         \\end tell
     ;
-    var out = try runRemctl(allocator, &.{ "osascript", "-e", script });
+    var out = try runRemctl(allocator, io, &.{ "osascript", "-e", script });
     defer {
         out.stdout.deinit(allocator);
         out.stderr.deinit(allocator);
@@ -315,7 +340,7 @@ fn fetchRemindersAppleScript(
         const rid = trimmed[0..tab];
         const title = trimmed[tab + 1 ..];
 
-        const existing_uuid = tw.dedup.findExistingUuid(allocator, rid) catch continue;
+        const existing_uuid = tw.dedup.findExistingUuid(allocator, io, rid) catch continue;
         defer if (existing_uuid) |u| allocator.free(u);
 
         const t = tw.Task{

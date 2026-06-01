@@ -1,5 +1,6 @@
 const std = @import("std");
 const tw = @import("twsync");
+const Io = std.Io;
 
 const VERSION = "0.1.0";
 const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
@@ -26,20 +27,17 @@ fn printVersion(writer: *std.Io.Writer) !void {
     try writer.print("{s}\n", .{VERSION});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var bw: [65536]u8 = undefined;
-    var stdout_fw = std.fs.File.stdout().writer(&bw);
+    var stdout_fw = Io.File.stdout().writer(io, &bw);
     const stdout = &stdout_fw.interface;
 
     var ebw: [4096]u8 = undefined;
-    var stderr_fw = std.fs.File.stderr().writer(&ebw);
+    var stderr_fw = Io.File.stderr().writer(io, &ebw);
     const stderr = &stderr_fw.interface;
 
     if (args.len >= 2) {
@@ -55,7 +53,7 @@ pub fn main() !void {
         }
     }
 
-    run(allocator, args, stdout, stderr) catch |err| {
+    run(gpa, init.io, init.environ_map, args, stdout, stderr) catch |err| {
         stderr.print("tw-mstodo: error: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
         std.process.exit(1);
@@ -70,16 +68,19 @@ const TokenData = struct {
     expires_at: i64 = 0,
 };
 
-fn getTokenFilePath(allocator: std.mem.Allocator) ![]u8 {
-    if (std.posix.getenv("MSTODO_TOKEN_FILE")) |p| return allocator.dupe(u8, p);
-    const home = std.posix.getenv("HOME") orelse "/tmp";
+fn getTokenFilePath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
+    if (env.get("MSTODO_TOKEN_FILE")) |p| return allocator.dupe(u8, p);
+    const home = env.get("HOME") orelse "/tmp";
     return std.fmt.allocPrint(allocator, "{s}/.config/tw-mstodo/token.json", .{home});
 }
 
-fn loadToken(allocator: std.mem.Allocator, path: []const u8) !TokenData {
-    const file = try std.fs.openFileAbsolute(path, .{});
-    defer file.close();
-    const content = try file.readToEndAlloc(allocator, 64 * 1024);
+fn loadToken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !TokenData {
+    const content = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        allocator,
+        .limited(64 * 1024),
+    );
     defer allocator.free(content);
     const parsed = try std.json.parseFromSlice(TokenData, allocator, content, .{
         .ignore_unknown_fields = true,
@@ -93,19 +94,20 @@ fn loadToken(allocator: std.mem.Allocator, path: []const u8) !TokenData {
     };
 }
 
-fn saveToken(allocator: std.mem.Allocator, path: []const u8, token: TokenData) !void {
-    // Ensure directory exists
-    const dir = std.fs.path.dirname(path) orelse ".";
-    std.fs.makeDirAbsolute(dir) catch |e| if (e != error.PathAlreadyExists) return e;
+fn saveToken(io: std.Io, allocator: std.mem.Allocator, path: []const u8, token: TokenData) !void {
+    // Ensure parent directory exists
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    std.Io.Dir.createDirAbsolute(io, dir_path, .default_dir) catch |e| if (e != error.PathAlreadyExists) return e;
 
     const json = try std.json.Stringify.valueAlloc(allocator, token, .{});
     defer allocator.free(json);
 
-    const file = try std.fs.createFileAbsolute(path, .{ .exclusive = false });
-    defer file.close();
-    // Mode 0o600: owner read/write only
-    try file.chmod(0o600);
-    try file.writeAll(json);
+    // Write with permissions 0o600 (owner read/write only)
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = json,
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
 }
 
 fn freeToken(allocator: std.mem.Allocator, token: *TokenData) void {
@@ -116,6 +118,7 @@ fn freeToken(allocator: std.mem.Allocator, token: *TokenData) void {
 
 fn refreshToken(
     allocator: std.mem.Allocator,
+    io: std.Io,
     client: *std.http.Client,
     client_id: []const u8,
     tenant_id: []const u8,
@@ -170,12 +173,13 @@ fn refreshToken(
         .access_token = try allocator.dupe(u8, parsed.value.access_token),
         .refresh_token = if (parsed.value.refresh_token) |r| try allocator.dupe(u8, r) else null,
         .token_type = try allocator.dupe(u8, parsed.value.token_type orelse "Bearer"),
-        .expires_at = std.time.timestamp() + (parsed.value.expires_in orelse 3600),
+        .expires_at = std.Io.Timestamp.now(io, .real).toSeconds() + (parsed.value.expires_in orelse 3600),
     };
 }
 
 fn runDeviceFlow(
     allocator: std.mem.Allocator,
+    io: std.Io,
     client: *std.http.Client,
     client_id: []const u8,
     tenant_id: []const u8,
@@ -235,9 +239,9 @@ fn runDeviceFlow(
     );
     defer allocator.free(token_url);
 
-    const deadline = std.time.timestamp() + dc.expires_in;
-    while (std.time.timestamp() < deadline) {
-        std.Thread.sleep(@intCast(dc.interval * std.time.ns_per_s));
+    const deadline = std.Io.Timestamp.now(io, .real).toSeconds() + dc.expires_in;
+    while (std.Io.Timestamp.now(io, .real).toSeconds() < deadline) {
+        try std.Io.sleep(io, .{ .nanoseconds = @as(i96, @intCast(dc.interval)) * std.time.ns_per_s }, .real);
 
         const poll_payload = try std.fmt.allocPrint(
             allocator,
@@ -277,7 +281,7 @@ fn runDeviceFlow(
                 .access_token = try allocator.dupe(u8, at),
                 .refresh_token = if (tr.value.refresh_token) |r| try allocator.dupe(u8, r) else null,
                 .token_type = try allocator.dupe(u8, tr.value.token_type orelse "Bearer"),
-                .expires_at = std.time.timestamp() + (tr.value.expires_in orelse 3600),
+                .expires_at = std.Io.Timestamp.now(io, .real).toSeconds() + (tr.value.expires_in orelse 3600),
             };
         }
         // "authorization_pending" is normal — keep polling
@@ -287,15 +291,17 @@ fn runDeviceFlow(
 
 fn run(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const client_id = std.posix.getenv("MSTODO_CLIENT_ID") orelse {
+    const client_id = env.get("MSTODO_CLIENT_ID") orelse {
         try stderr.print("tw-mstodo: MSTODO_CLIENT_ID environment variable is required\n", .{});
         return error.MissingClientId;
     };
-    const tenant_id = std.posix.getenv("MSTODO_TENANT_ID") orelse "consumers";
+    const tenant_id = env.get("MSTODO_TENANT_ID") orelse "consumers";
 
     var want_auth = false;
     var writeback_id: ?[]const u8 = null;
@@ -316,31 +322,31 @@ fn run(
         }
     }
 
-    const token_path = try getTokenFilePath(allocator);
+    const token_path = try getTokenFilePath(allocator, env);
     defer allocator.free(token_path);
 
-    var client = std.http.Client{ .allocator = allocator };
+    var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
 
     if (want_auth) {
-        var token = try runDeviceFlow(allocator, &client, client_id, tenant_id, stderr);
+        var token = try runDeviceFlow(allocator, io, &client, client_id, tenant_id, stderr);
         defer freeToken(allocator, &token);
-        try saveToken(allocator, token_path, token);
+        try saveToken(io, allocator, token_path, token);
         try stderr.print("tw-mstodo: authentication successful, token saved to {s}\n", .{token_path});
         try stderr.flush();
         return;
     }
 
     // Load + refresh token
-    var token = loadToken(allocator, token_path) catch {
+    var token = loadToken(io, allocator, token_path) catch {
         try stderr.print("tw-mstodo: no token found, run: tw-mstodo --auth\n", .{});
         return error.NoToken;
     };
     defer freeToken(allocator, &token);
 
-    if (std.time.timestamp() >= token.expires_at - 60) {
-        try refreshToken(allocator, &client, client_id, tenant_id, &token);
-        try saveToken(allocator, token_path, token);
+    if (std.Io.Timestamp.now(io, .real).toSeconds() >= token.expires_at - 60) {
+        try refreshToken(allocator, io, &client, client_id, tenant_id, &token);
+        try saveToken(io, allocator, token_path, token);
     }
 
     const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token.access_token});
@@ -370,7 +376,7 @@ fn run(
             }
             if (!found) continue;
         }
-        try fetchListTasks(allocator, &client, auth_header, lst.id, lst.displayName, stdout, stderr);
+        try fetchListTasks(allocator, io, &client, auth_header, lst.id, lst.displayName, stdout, stderr);
     }
 }
 
@@ -429,6 +435,7 @@ const MsTask = struct {
 
 fn fetchListTasks(
     allocator: std.mem.Allocator,
+    io: std.Io,
     client: *std.http.Client,
     auth_header: []const u8,
     list_id: []const u8,
@@ -467,7 +474,7 @@ fn fetchListTasks(
         };
 
         for (parsed.value.value) |ms_task| {
-            try emitMsTask(allocator, ms_task, list_name, stdout, stderr);
+            try emitMsTask(allocator, io, ms_task, list_name, stdout, stderr);
         }
 
         next_url = if (parsed.value.@"@odata.nextLink") |nl|
@@ -479,12 +486,13 @@ fn fetchListTasks(
 
 fn emitMsTask(
     allocator: std.mem.Allocator,
+    io: std.Io,
     ms_task: MsTask,
     list_name: []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, ms_task.id) catch |err| {
+    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, ms_task.id) catch |err| {
         stderr.print("tw-mstodo: dedup error: {s}\n", .{@errorName(err)}) catch {};
         return;
     };

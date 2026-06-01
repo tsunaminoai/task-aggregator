@@ -12,33 +12,48 @@ pub const FindError = error{
 /// Caller owns the returned slice (allocated with allocator).
 pub fn findExistingUuid(
     allocator: std.mem.Allocator,
+    io: std.Io,
     source_id: []const u8,
 ) !?[]const u8 {
     const filter = try std.fmt.allocPrint(allocator, "source_id:{s}", .{source_id});
     defer allocator.free(filter);
 
-    var child = std.process.Child.init(
-        &.{ "task", "export", "rc.json.array=off", "rc.verbose=nothing", filter },
-        allocator,
-    );
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-
-    child.spawn() catch |err| switch (err) {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "task", "export", "rc.json.array=off", "rc.verbose=nothing", filter },
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| switch (err) {
         error.FileNotFound => return FindError.TaskBinaryNotFound,
         else => return err,
     };
 
-    var stdout: std.ArrayList(u8) = .empty;
-    var stderr: std.ArrayList(u8) = .empty;
-    defer stdout.deinit(allocator);
-    defer stderr.deinit(allocator);
+    // Read stdout into a buffer
+    var stdout_buf: std.ArrayList(u8) = .empty;
+    defer stdout_buf.deinit(allocator);
 
-    try child.collectOutput(allocator, &stdout, &stderr, 4 * 1024 * 1024);
-    const term = try child.wait();
-    _ = term;
+    if (child.stdout) |stdout_file| {
+        var read_buf: [4096]u8 = undefined;
+        var reader = stdout_file.reader(io, &read_buf);
+        var aw = std.Io.Writer.Allocating.init(allocator);
+        defer aw.deinit();
+        _ = try reader.interface.streamRemaining(&aw.writer);
+        var body_list = aw.toArrayList();
+        defer body_list.deinit(allocator);
+        try stdout_buf.appendSlice(allocator, body_list.items);
+    }
 
-    const out = std.mem.trim(u8, stdout.items, " \t\r\n");
+    // Drain stderr to avoid pipe buffer deadlock
+    if (child.stderr) |stderr_file| {
+        var read_buf: [4096]u8 = undefined;
+        var reader = stderr_file.reader(io, &read_buf);
+        var discard_buf: [4096]u8 = undefined;
+        var discard = std.Io.Writer.Discarding.init(&discard_buf);
+        _ = reader.interface.streamRemaining(&discard.writer) catch {};
+    }
+
+    _ = try child.wait(io);
+
+    const out = std.mem.trim(u8, stdout_buf.items, " \t\r\n");
     if (out.len == 0 or std.mem.eql(u8, out, "[]")) return null;
 
     // task export rc.json.array=off emits one JSON object per line.
