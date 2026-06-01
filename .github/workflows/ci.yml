@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel in-flight runs for the same branch/PR
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Build + help/version checks + platform gate — matrix across all targets
+  # -------------------------------------------------------------------------
+  verify:
+    name: Build & verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-13]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: "0.16.0"
+
+      - name: Build all adapters
+        run: zig build
+
+      - name: --help and --version for every adapter (exit 0 required)
+        run: |
+          for bin in tw-gh tw-mstodo tw-outlook-cal tw-reminders tw-ninja; do
+            echo "→ $bin --help"
+            ./zig-out/bin/$bin --help > /dev/null
+            echo "→ $bin --version"
+            ./zig-out/bin/$bin --version > /dev/null
+          done
+
+      # tw-reminders must exit 0 on Linux with a clear stderr message, not a crash
+      - name: tw-reminders platform gate (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          ./zig-out/bin/tw-reminders 2>gate.txt
+          grep -q "not supported" gate.txt
+          echo "gate.txt contents: $(cat gate.txt)"
+
+      # tw-reminders on Linux must produce empty stdout
+      - name: tw-reminders stdout is empty on Linux
+        if: runner.os == 'Linux'
+        run: |
+          out=$(./zig-out/bin/tw-reminders 2>/dev/null || true)
+          test -z "$out"
+
+  # -------------------------------------------------------------------------
+  # Unit tests — zig build test (pure, no external deps)
+  # -------------------------------------------------------------------------
+  unit-test:
+    name: Unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-13]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: "0.16.0"
+
+      - name: Run twsync unit tests
+        run: zig build test
+
+  # -------------------------------------------------------------------------
+  # Nix flake structure check (Linux only; no Zig build in the Nix sandbox)
+  # -------------------------------------------------------------------------
+  nix-check:
+    name: Nix flake check
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@v14
+
+      - name: Check flake structure and meta blocks
+        run: nix flake check --no-build
+
+  # -------------------------------------------------------------------------
+  # Integration smoke tests — only on push to main (secrets not available
+  # on fork PRs). tw-mstodo / tw-outlook-cal are excluded because the
+  # OAuth2 device flow requires interactive browser auth and cannot be
+  # automated here.
+  # -------------------------------------------------------------------------
+  integration:
+    name: Integration smoke tests
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: "0.16.0"
+
+      - name: Build all adapters
+        run: zig build
+
+      - name: tw-gh — fetch open issues, validate JSON shape
+        if: ${{ env.GH_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          # Fetch up to 20 lines; an empty result (no open issues) is also valid
+          output=$(./zig-out/bin/tw-gh \
+            --repo tsunaminoai/task-aggregator \
+            --state open 2>/dev/null | head -20 || true)
+          if [ -n "$output" ]; then
+            echo "$output" | jq -e 'has("description") and has("source_id") and has("status")' > /dev/null
+            echo "tw-gh: JSON shape OK"
+          else
+            echo "tw-gh: no open issues (empty output is valid)"
+          fi
+
+      - name: tw-ninja — fetch tasks, validate JSON lines
+        if: ${{ env.NINJA_TOKEN != '' }}
+        env:
+          NINJA_TOKEN: ${{ secrets.NINJA_TOKEN }}
+          NINJA_URL: ${{ secrets.NINJA_URL }}
+        run: |
+          output=$(./zig-out/bin/tw-ninja 2>/dev/null | head -5 || true)
+          if [ -n "$output" ]; then
+            echo "$output" | jq empty
+            echo "tw-ninja: JSON shape OK"
+          else
+            echo "tw-ninja: no tasks returned (empty output is valid)"
+          fi
+
+# ---------------------------------------------------------------------------
+# Required secrets (Settings → Secrets and variables → Actions):
+#
+#   GH_TOKEN    — GitHub PAT with repo + read:org scopes (for tw-gh)
+#   NINJA_TOKEN — Invoice Ninja API token (for tw-ninja)
+#   NINJA_URL   — Invoice Ninja base URL, optional (self-hosted only)
+#
+# tw-mstodo / tw-outlook-cal cannot be tested in CI without interactive
+# OAuth2 device-flow auth. Test these manually:
+#   MSTODO_CLIENT_ID=xxx tw-mstodo --auth
+#   tw-outlook-cal --days 7 | head -5 | jq .
+# ---------------------------------------------------------------------------

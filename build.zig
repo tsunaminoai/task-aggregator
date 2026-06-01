@@ -47,4 +47,16 @@ pub fn build(b: *std.Build) void {
         );
         run_step.dependOn(&run.step);
     }
+
+    // Unit tests for the twsync library (no external I/O; safe to run in CI)
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("lib/twsync/task_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.addImport("twsync", twsync);
+    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const run_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Run twsync unit tests");
+    test_step.dependOn(&run_tests.step);
 }
