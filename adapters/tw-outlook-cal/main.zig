@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     try stdout.flush();
+    try stderr.flush();
 }
 
 const TokenData = struct {

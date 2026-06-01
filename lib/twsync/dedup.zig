@@ -19,7 +19,7 @@ pub fn findExistingUuid(
     defer allocator.free(filter);
 
     var child = std.process.spawn(io, .{
-        .argv = &.{ "task", "export", "rc.json.array=off", "rc.verbose=nothing", filter },
+        .argv = &.{ "task", "rc.json.array=off", "rc.verbose=nothing", filter, "export" },
         .stdout = .pipe,
         .stderr = .pipe,
     }) catch |err| switch (err) {

@@ -60,6 +60,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     try stdout.flush();
+    try stderr.flush();
 }
 
 const Opts = struct {
@@ -313,13 +314,17 @@ fn emitIssue(
 
     // Build annotation from first 200 chars of body
     var annotations: ?[]tw.Annotation = null;
-    defer if (annotations) |a| allocator.free(a);
+    var ann_entry_str: ?[]u8 = null;
+    defer {
+        if (annotations) |a| allocator.free(a);
+        if (ann_entry_str) |e| allocator.free(e);
+    }
     const body_text = issue.body orelse "";
     if (body_text.len > 0) {
         const snippet = body_text[0..@min(body_text.len, 200)];
         const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
         const entry_str = try allocator.dupe(u8, &entry_ts);
-        defer allocator.free(entry_str);
+        ann_entry_str = entry_str; // keep alive until emit
         const ann_slice = try allocator.alloc(tw.Annotation, 1);
         ann_slice[0] = .{ .entry = entry_str, .description = snippet };
         annotations = ann_slice;
@@ -397,7 +402,9 @@ fn httpGet(
     var aw = std.Io.Writer.Allocating.init(allocator);
     defer aw.deinit();
     var transfer_buf: [4096]u8 = undefined;
-    const body_reader = response.reader(&transfer_buf);
+    var decompress: std.http.Decompress = undefined;
+    var decompress_buf: [64 * 1024]u8 = undefined;
+    const body_reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
     _ = try body_reader.streamRemaining(&aw.writer);
     var body_list = aw.toArrayList();
 
