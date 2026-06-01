@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+# Taskwarrior on-modify hook: writes completions back to source systems.
+# MUST echo the modified task JSON as the first line of output.
+
+read -r original
+read -r modified
+
+printf '%s\n' "$modified"   # Always pass through first
+
+orig_status=$(printf '%s' "$original" | jq -r '.status')
+new_status=$(printf '%s'  "$modified" | jq -r '.status')
+
+if [ "$orig_status" != "completed" ] && [ "$new_status" = "completed" ]; then
+  source=$(printf '%s' "$modified" | jq -r '.source // empty')
+  sid=$(printf '%s'    "$modified" | jq -r '.source_id // empty')
+
+  [ -z "$sid" ] && exit 0
+
+  case "$source" in
+    mstodo)    tw-mstodo    --writeback-complete "$sid" ;;
+    reminders) tw-reminders --complete "$sid" ;;
+    ninja)     tw-ninja     --complete "$sid" ;;
+    github)    : ;; # Intentionally no writeback — close GH issues manually
+  esac
+fi

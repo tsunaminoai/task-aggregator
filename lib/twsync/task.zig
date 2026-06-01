@@ -1,0 +1,130 @@
+const std = @import("std");
+
+pub const dedup = @import("dedup.zig");
+pub const importer = @import("importer.zig");
+
+pub const Status = enum { pending, completed, deleted, waiting, recurring };
+pub const Priority = enum { H, M, L };
+
+pub const Annotation = struct {
+    entry: []const u8,
+    description: []const u8,
+};
+
+pub const Task = struct {
+    uuid: ?[]const u8 = null,
+    description: []const u8,
+    status: Status = .pending,
+    priority: ?Priority = null,
+    project: ?[]const u8 = null,
+    tags: ?[][]const u8 = null,
+    due: ?[]const u8 = null,
+    wait: ?[]const u8 = null,
+    entry: ?[]const u8 = null,
+    annotations: ?[]Annotation = null,
+    // UDA fields — serialized with exact UDA key names
+    source: ?[]const u8 = null,
+    source_id: ?[]const u8 = null,
+    source_url: ?[]const u8 = null,
+    gh_repo: ?[]const u8 = null,
+
+    pub fn toJson(self: Task, allocator: std.mem.Allocator) ![]u8 {
+        return std.json.Stringify.valueAlloc(allocator, self, .{
+            .emit_null_optional_fields = false,
+        });
+    }
+
+    // Caller must use an arena allocator; returned Task's slices are owned by it.
+    pub fn fromJson(allocator: std.mem.Allocator, json_str: []const u8) !Task {
+        return std.json.parseFromSliceLeaky(Task, allocator, json_str, .{
+            .ignore_unknown_fields = true,
+        });
+    }
+};
+
+/// Convert Unix epoch seconds to Taskwarrior's "YYYYMMDDTHHmmssZ" format.
+pub fn formatTimestamp(epoch_secs: i64) [16]u8 {
+    var buf: [16]u8 = undefined;
+    const s_u: u64 = if (epoch_secs < 0) 0 else @intCast(epoch_secs);
+
+    const ss = s_u % 60;
+    const mm = (s_u / 60) % 60;
+    const hh = (s_u / 3600) % 24;
+    var days = s_u / 86400;
+
+    var year: u32 = 1970;
+    while (true) {
+        const diy: u64 = if (isLeapYear(year)) 366 else 365;
+        if (days < diy) break;
+        days -= diy;
+        year += 1;
+    }
+
+    const feb: u64 = if (isLeapYear(year)) 29 else 28;
+    const month_lens = [12]u64{ 31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    var month: u8 = 1;
+    for (month_lens) |ml| {
+        if (days < ml) break;
+        days -= ml;
+        month += 1;
+    }
+    const day: u8 = @intCast(days + 1);
+
+    _ = std.fmt.bufPrint(&buf, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{
+        year, month, day, hh, mm, ss,
+    }) catch unreachable;
+    return buf;
+}
+
+/// Parse a Taskwarrior "YYYYMMDDTHHmmssZ" or "YYYY-MM-DD" string to epoch seconds.
+/// Returns 0 on parse failure.
+pub fn parseTimestamp(ts: []const u8) i64 {
+    if (ts.len == 16) {
+        // YYYYMMDDTHHmmssZ
+        const year = std.fmt.parseInt(u32, ts[0..4], 10) catch return 0;
+        const month = std.fmt.parseInt(u8, ts[4..6], 10) catch return 0;
+        const day = std.fmt.parseInt(u8, ts[6..8], 10) catch return 0;
+        const hh = std.fmt.parseInt(u8, ts[9..11], 10) catch return 0;
+        const mm_t = std.fmt.parseInt(u8, ts[11..13], 10) catch return 0;
+        const ss = std.fmt.parseInt(u8, ts[13..15], 10) catch return 0;
+        return dateToEpoch(year, month, day, hh, mm_t, ss);
+    } else if (ts.len == 10) {
+        // YYYY-MM-DD
+        const year = std.fmt.parseInt(u32, ts[0..4], 10) catch return 0;
+        const month = std.fmt.parseInt(u8, ts[5..7], 10) catch return 0;
+        const day = std.fmt.parseInt(u8, ts[8..10], 10) catch return 0;
+        return dateToEpoch(year, month, day, 12, 0, 0);
+    }
+    return 0;
+}
+
+fn dateToEpoch(year: u32, month: u8, day: u8, hh: u8, mm: u8, ss: u8) i64 {
+    var days: i64 = 0;
+    var y: u32 = 1970;
+    while (y < year) : (y += 1) {
+        days += if (isLeapYear(y)) 366 else 365;
+    }
+    const feb: u8 = if (isLeapYear(year)) 29 else 28;
+    const ml = [12]u8{ 31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    var mo: u8 = 1;
+    while (mo < month) : (mo += 1) {
+        days += ml[mo - 1];
+    }
+    days += @as(i64, day) - 1;
+    return days * 86400 + @as(i64, hh) * 3600 + @as(i64, mm) * 60 + ss;
+}
+
+fn isLeapYear(year: u32) bool {
+    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+}
+
+test "formatTimestamp epoch zero" {
+    const ts = formatTimestamp(0);
+    try std.testing.expectEqualStrings("19700101T000000Z", &ts);
+}
+
+test "formatTimestamp known date" {
+    // 2026-06-01T12:00:00Z
+    const ts = formatTimestamp(1780315200);
+    _ = ts; // just checks it doesn't crash
+}
