@@ -2,6 +2,8 @@
 
 Zig 0.16.0 CLI adapters that pull tasks from external sources into [Taskwarrior](https://taskwarrior.org/) via `task import`. Each adapter writes newline-delimited JSON to stdout; you pipe it to `task import`.
 
+Imports are **idempotent** — each adapter queries for an existing task by `source_id` before emitting, so running the same adapter twice updates existing tasks rather than creating duplicates.
+
 ## Adapters
 
 | Binary | Source | Auth |
@@ -16,13 +18,13 @@ Zig 0.16.0 CLI adapters that pull tasks from external sources into [Taskwarrior]
 
 ## Quick start
 
-### 1. Prerequisites
+### 1. Register UDAs
 
 ```sh
-cat taskrc-snippet.conf >> ~/.taskrc   # register UDAs
+cat taskrc-snippet.conf >> ~/.taskrc
 ```
 
-### 2. Enter the dev shell (provides zig 0.16.0, task, jq, gh)
+### 2. Enter the dev shell (provides Zig 0.16.0, task, jq, gh)
 
 ```sh
 nix develop
@@ -35,11 +37,43 @@ zig build
 # binaries land in ./zig-out/bin/
 ```
 
-### 4. Run an adapter
+### 4. Safe test run (sandbox — does not touch ~/.task)
+
+Before importing into your real Taskwarrior database, test in an isolated sandbox:
 
 ```sh
-GH_TOKEN=ghp_xxx zig build run-tw-gh -- --org myorg | task import
-NINJA_TOKEN=xxx   zig build run-tw-ninja                | task import
+# Create a sandbox with only the UDAs configured
+mkdir -p /tmp/tw-test
+cat > /tmp/tw-test/taskrc << 'EOF'
+data.location=/tmp/tw-test
+confirmation=no
+verbose=nothing
+uda.source.type=string
+uda.source.label=Source
+uda.source_id.type=string
+uda.source_id.label=Source ID
+uda.source_url.type=string
+uda.source_url.label=Source URL
+uda.gh_repo.type=string
+uda.gh_repo.label=GitHub Repo
+EOF
+
+# Run an adapter and import into the sandbox
+GH_TOKEN=ghp_xxx TASKDATA=/tmp/tw-test TASKRC=/tmp/tw-test/taskrc \
+  ./zig-out/bin/tw-gh --repo owner/repo --state open | \
+  TASKDATA=/tmp/tw-test TASKRC=/tmp/tw-test/taskrc task import
+
+# Inspect results
+TASKDATA=/tmp/tw-test TASKRC=/tmp/tw-test/taskrc task list
+```
+
+### 5. Import into your real instance
+
+Once satisfied:
+
+```sh
+GH_TOKEN=ghp_xxx tw-gh --org myorg | task import
+NINJA_TOKEN=xxx   tw-ninja           | task import
 ```
 
 ---
@@ -49,7 +83,7 @@ NINJA_TOKEN=xxx   zig build run-tw-ninja                | task import
 ```sh
 nix build .#default          # build all five adapters
 nix build .#tw-gh            # build one adapter
-nix flake check              # run all checks
+nix flake check --no-build   # validate flake structure
 ```
 
 Add to your NixOS/home-manager config:
@@ -68,18 +102,31 @@ environment.systemPackages = [
 
 ```
 tw-gh [flags]
-  --org <name>        Fetch all repos in org (repeatable)
-  --repo <owner/name> Fetch a specific repo (repeatable)
-  --label <label>     Filter by label, OR logic (repeatable)
-  --assignee <login>  Filter by assignee
-  --since <ISO-date>  Only issues updated after this date
+  --org <name>          Fetch all repos in org (repeatable)
+  --repo <owner/name>   Fetch a specific repo (repeatable)
+  --label <label>       Filter by label, OR logic (repeatable)
+  --assignee <login>    Filter by assignee
+  --since <ISO-date>    Only issues updated after this date
   --state open|closed|all   (default: open)
-  --project <prefix>  Taskwarrior project prefix
+  --project <prefix>    Taskwarrior project prefix (default: org name)
+  --help / --version
 ```
 
 **Env vars:**
 - `GH_TOKEN` (required) — PAT with `repo` + `read:org` scopes
 - `GH_API_URL` (optional) — GitHub Enterprise Server base URL
+
+**Taskwarrior mapping:**
+
+| GitHub field | Taskwarrior field |
+|---|---|
+| title | `description` |
+| `owner/repo#N` | `source_id` |
+| `html_url` | `source_url` |
+| labels | `tags` (spaces replaced with `_`) |
+| milestone `due_on` | `due` (noon UTC) |
+| org or `--project` | `project` |
+| body (first 200 chars) | annotation |
 
 ```sh
 GH_TOKEN=ghp_xxx tw-gh --org myorg --state open | task import
@@ -94,8 +141,9 @@ GH_TOKEN=ghp_xxx tw-gh --repo owner/repo --label bug | task import
 
 ```sh
 MSTODO_CLIENT_ID=<azure-app-id> tw-mstodo --auth
-# Opens browser, prints a code — paste it at login.microsoftonline.com/common/oauth2/deviceauth
+# Prints a code and URL — open the URL and enter the code
 # Token saved to ~/.config/tw-mstodo/token.json (mode 0600)
+# Token is refreshed automatically on subsequent runs
 ```
 
 ```
@@ -104,12 +152,24 @@ tw-mstodo [flags]
   --list <displayName>           Fetch specific list (repeatable)
   --auth                         Run device flow and save token
   --writeback-complete <id>      Mark task complete in MS To Do
+  --help / --version
 ```
 
 **Env vars:**
 - `MSTODO_CLIENT_ID` (required) — Azure app registration client ID
 - `MSTODO_TENANT_ID` (optional, default: `consumers`)
 - `MSTODO_TOKEN_FILE` (optional, default: `~/.config/tw-mstodo/token.json`)
+
+**Taskwarrior mapping:**
+
+| MS To Do field | Taskwarrior field |
+|---|---|
+| title | `description` |
+| task `id` | `source_id` |
+| `webLink` | `source_url` |
+| `dueDateTime` | `due` |
+| importance (high/normal/low) | `priority` (H/M/L) |
+| list `displayName` | `project` |
 
 ```sh
 MSTODO_CLIENT_ID=xxx tw-mstodo --all-lists | task import
@@ -119,32 +179,34 @@ MSTODO_CLIENT_ID=xxx tw-mstodo --all-lists | task import
 
 ### tw-outlook-cal — Outlook Calendar
 
-Reuses the `tw-mstodo` token. Run `tw-mstodo --auth` first.
+Reuses the `tw-mstodo` token (`source` UDA value is `mstodo`). Run `tw-mstodo --auth` first.
 
 ```
 tw-outlook-cal [flags]
   --days <n>          Lookahead window in days (default: 14)
   --calendar <name>   Specific calendar (default: primary)
+  --help / --version
 ```
+
+Events get `+calendar` tag; all-day events also get `+allday`. `wait` is set to one hour before event start as a reminder to prepare.
 
 ```sh
 tw-outlook-cal --days 7 | task import
 ```
 
-Events get `+calendar` tag; all-day events also get `+allday`. `wait` is set to one hour before the event start.
-
 ---
 
 ### tw-reminders — Apple Reminders
 
-**macOS only.** On other platforms it exits 0 with a message on stderr.
+**macOS only.** On Linux/other platforms the binary exits 0 with a message on stderr — it compiles everywhere but does nothing off-Darwin.
 
-Requires [`remctl`](https://github.com/jcs/remctl) on PATH, with osascript as a fallback.
+Requires [`remctl`](https://github.com/jcs/remctl) on PATH, with `osascript` as a fallback if remctl is unavailable or fails.
 
 ```
 tw-reminders [flags]
   --lists <name,...>   Comma-separated list names (default: all)
-  --complete <id>      Mark reminder complete
+  --complete <id>      Mark reminder complete (used by writeback hook)
+  --help / --version
 ```
 
 ```sh
@@ -160,10 +222,12 @@ tw-ninja [flags]
   --project-filter <name>   Only tasks in this project
   --client-filter <name>    Only tasks for this client
   --complete <id>           Mark task done (status_id=4)
+  --help / --version
 ```
 
 **Env vars:**
-- `NINJA_TOKEN` (required) — Settings → API Tokens
+
+- `NINJA_TOKEN` (required) — Settings → API Tokens in Invoice Ninja
 - `NINJA_URL` (optional, default: `https://invoicing.co`) — self-hosted base URL
 
 ```sh
@@ -175,18 +239,20 @@ NINJA_TOKEN=xxx NINJA_URL=https://ninja.example.com tw-ninja | task import
 
 ## Taskwarrior UDAs
 
-All adapters set these custom fields (register them once):
+All adapters set these custom fields. Register them once with:
 
 ```sh
 cat taskrc-snippet.conf >> ~/.taskrc
 ```
 
-| UDA | Description |
-|---|---|
-| `source` | Source system: `github`, `mstodo`, `reminders`, `ninja` |
-| `source_id` | Unique ID within the source (used for deduplication) |
-| `source_url` | Link back to the original item |
-| `gh_repo` | GitHub repo (`owner/repo`), set by tw-gh |
+| UDA | Values | Set by |
+| --- | --- | --- |
+| `source` | `github`, `mstodo`, `reminders`, `ninja` | all adapters |
+| `source_id` | e.g. `owner/repo#42`, task UUID | all adapters |
+| `source_url` | URL to original item | tw-gh, tw-mstodo, tw-outlook-cal |
+| `gh_repo` | `owner/repo` | tw-gh only |
+
+> `tw-outlook-cal` uses `source=mstodo` since it shares the same Microsoft Graph token and writeback path as `tw-mstodo`.
 
 ---
 
@@ -195,19 +261,16 @@ cat taskrc-snippet.conf >> ~/.taskrc
 When you mark a task `done` in Taskwarrior, the hook propagates the completion back to the source system.
 
 ```sh
-# Install
 chmod +x hooks/on-modify-writeback
 ln -s "$(pwd)/hooks/on-modify-writeback" ~/.task/hooks/on-modify-writeback
 ```
 
-Writeback support:
-
-| Source | Behaviour |
+| Source | Writeback behaviour |
 |---|---|
+| `github` | **No writeback** — close issues manually |
 | `mstodo` | Marks task complete via MS Graph |
 | `ninja` | Sets `status_id=4` via Invoice Ninja API |
 | `reminders` | Calls `remctl complete <id>` |
-| `github` | **No writeback** — close issues manually |
 
 ---
 
@@ -233,24 +296,27 @@ systemd.user.timers.tw-sync = {
 };
 ```
 
-### macOS (launchd, every 15 min)
+### macOS (launchd, every 15 min — Reminders + full sync)
 
 ```sh
 cp launchd/com.sc2.tw-reminders.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.sc2.tw-reminders.plist
 ```
 
+The plist runs `tw-reminders | task import` every 900 seconds. Edit it to add other adapters or adjust the interval.
+
 ---
 
 ## Development
 
 ```sh
-nix develop                          # enter shell with zig 0.16.0
-zig build                            # build all
-zig build -Dtool=tw-gh               # build one adapter
-zig build run-tw-gh -- --help        # run with args
+nix develop                              # enter shell with Zig 0.16.0, task, jq, gh
+zig build                               # build all adapters
+zig build -Dtool=tw-gh                  # build one adapter
+zig build test                          # run twsync unit tests (15 tests)
+zig build run-tw-gh -- --help           # run with args
 
-# Test JSON output without importing
+# Inspect raw JSON output before importing
 GH_TOKEN=xxx zig build run-tw-gh -- --repo owner/repo | jq .
 ```
 
@@ -259,7 +325,7 @@ GH_TOKEN=xxx zig build run-tw-gh -- --repo owner/repo | jq .
 ## Nixpkgs staging
 
 Per-adapter `package.nix` stubs live in `nixpkgs/pkgs/tools/task-management/`.
-To generate the dependency manifest for a nixpkgs PR:
+To generate the Zig dependency manifest for a nixpkgs PR:
 
 ```sh
 nix run nixpkgs#zon2nix -- build.zig.zon \
