@@ -131,8 +131,8 @@ fn fetchReminders(
         lists_out.stderr.deinit(allocator);
     }
 
-    if (lists_out.term != .Exited or lists_out.term.Exited != 0) {
-        if (lists_out.term == .Exited and lists_out.term.Exited == 1) {
+    if (lists_out.term != .exited or lists_out.term.exited != 0) {
+        if (lists_out.term == .exited and lists_out.term.exited == 1) {
             try stderr.print("tw-reminders: remctl exited with code 1 — may need TCC permission\n", .{});
         }
         return error.RemctlFailed;
@@ -217,7 +217,7 @@ fn fetchListReminders(
         out.stderr.deinit(allocator);
     }
 
-    if (out.term != .Exited or out.term.Exited != 0) return error.RemctlFailed;
+    if (out.term != .exited or out.term.exited != 0) return error.RemctlFailed;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -295,7 +295,7 @@ fn markCompleteRemctl(
         out.stdout.deinit(allocator);
         out.stderr.deinit(allocator);
     }
-    if (out.term != .Exited or out.term.Exited != 0) {
+    if (out.term != .exited or out.term.exited != 0) {
         try stderr.print("tw-reminders: remctl complete failed for {s}\n", .{id});
     }
 }
@@ -326,7 +326,7 @@ fn fetchRemindersAppleScript(
         out.stderr.deinit(allocator);
     }
 
-    if (out.term != .Exited or out.term.Exited != 0) {
+    if (out.term != .exited or out.term.exited != 0) {
         try stderr.print("tw-reminders: osascript fallback also failed\n", .{});
         return error.AppleScriptFailed;
     }

@@ -85,11 +85,18 @@
       };
 
       checks =
+        let
+          # tw-reminders is Darwin-only; exclude it from checks on Linux to
+          # prevent `nix flake check` from refusing to evaluate it.
+          checkAdapters =
+            if pkgs.stdenv.isDarwin then adapters
+            else builtins.filter (n: n != "tw-reminders") adapters;
+        in
         builtins.listToAttrs
         (map (n: {
             name = n;
             value = mkAdapter n;
           })
-          adapters);
+          checkAdapters);
     });
 }
