@@ -26,12 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: "0.16.0"
+      - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Build all adapters
-        run: zig build
+        run: nix develop --command zig build
 
       - name: --help and --version for every adapter (exit 0 required)
         run: |
@@ -71,12 +69,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: "0.16.0"
+      - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Run twsync unit tests
-        run: zig build test
+        run: nix develop --command zig build test
 
   # -------------------------------------------------------------------------
   # Nix flake structure check (Linux only; no Zig build in the Nix sandbox)
@@ -107,12 +103,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: "0.16.0"
+      - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Build all adapters
-        run: zig build
+        run: nix develop --command zig build
 
       - name: tw-gh — fetch open issues, validate JSON shape
         if: ${{ env.GH_TOKEN != '' }}
