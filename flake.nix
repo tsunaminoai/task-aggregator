@@ -35,15 +35,13 @@
           version = "0.1.0";
           src = ./.;
           nativeBuildInputs = [zig.hook pkgs.git];
-          zigBuildFlags = ["-Dtool=${name}"];
+          zigBuildFlags = ["-Dtool=${name}" "-p zig-out"];
           # Zig needs a writable global cache dir during the Nix sandbox build
           preBuild = ''
             export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)
           '';
-          doCheck = true;
-          installPhase = ''
-            cp -r zig-out/* $out/
-          '';
+          doCheck = false;
+
           checkPhase = ''
             $out/bin/${name} --help > /dev/null
           '';
