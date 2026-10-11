@@ -1,6 +1,7 @@
 const std = @import("std");
-const tw = @import("twsync");
 const Io = std.Io;
+
+const tw = @import("twsync");
 
 const VERSION = "0.1.0";
 
@@ -277,7 +278,11 @@ fn fetchIssues(
                 }
                 if (!matched) continue;
             }
-            try emitIssue(allocator, io, issue, repo, project, stdout, stderr);
+            const repo_name = repo[(std.mem.lastIndexOfScalar(u8, repo, '/') orelse 0) + 1 ..];
+            const pro = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ project, repo_name });
+            defer allocator.free(pro);
+
+            try emitIssue(allocator, io, issue, repo, pro, stdout, stderr);
         }
         page_url = result.link_next;
     }

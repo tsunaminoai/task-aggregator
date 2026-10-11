@@ -21,7 +21,13 @@
       zig = zig2nix.packages.${system}."zig-0_16_0";
       zls = zig2nix.packages.${system}."zls-0_16_0";
 
-      adapters = ["tw-gh" "tw-mstodo" "tw-outlook-cal" "tw-reminders" "tw-ninja"];
+      adapters = [
+        "tw-gh"
+        "tw-mstodo"
+        "tw-outlook-cal"
+        "tw-ninja"
+        # "tw-reminders"
+      ];
 
       mkAdapter = name:
         pkgs.stdenv.mkDerivation {
@@ -35,6 +41,9 @@
             export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)
           '';
           doCheck = true;
+          installPhase = ''
+            cp -r zig-out/* $out/
+          '';
           checkPhase = ''
             $out/bin/${name} --help > /dev/null
           '';
@@ -84,14 +93,14 @@
         '';
       };
 
-      checks =
-        let
-          # tw-reminders is Darwin-only; exclude it from checks on Linux to
-          # prevent `nix flake check` from refusing to evaluate it.
-          checkAdapters =
-            if pkgs.stdenv.isDarwin then adapters
-            else builtins.filter (n: n != "tw-reminders") adapters;
-        in
+      checks = let
+        # tw-reminders is Darwin-only; exclude it from checks on Linux to
+        # prevent `nix flake check` from refusing to evaluate it.
+        checkAdapters =
+          if pkgs.stdenv.isDarwin
+          then adapters
+          else builtins.filter (n: n != "tw-reminders") adapters;
+      in
         builtins.listToAttrs
         (map (n: {
             name = n;
