@@ -1,6 +1,11 @@
 const std = @import("std");
-const tw = @import("twsync");
+const Array = std.ArrayList;
+const Allocator = std.mem.Allocator;
+const tst = std.testing;
+const math = std.math;
 const Io = std.Io;
+
+const tw = @import("twsync");
 
 const VERSION = "0.1.0";
 
@@ -108,9 +113,9 @@ fn run(
 
     // Paginate through tasks
     var current_page: u32 = 1;
-    var last_page: u32 = 1;
+    var total: u32 = 1;
 
-    while (current_page <= last_page) : (current_page += 1) {
+    while (current_page <= total) : (current_page += 1) {
         const url = try std.fmt.allocPrint(
             allocator,
             "{s}/api/v1/tasks?include=project,client&per_page=100&page={d}",
@@ -125,22 +130,15 @@ fn run(
         defer arena.deinit();
 
         // Parse the response envelope
-        const Envelope = struct {
-            data: []NinjaTaskRaw,
-            meta: struct {
-                current_page: u32,
-                last_page: u32,
-            },
-        };
 
         const parsed = std.json.parseFromSlice(Envelope, arena.allocator(), body, .{
             .ignore_unknown_fields = true,
         }) catch |e| {
-            try stderr.print("tw-ninja: parse error: {s}\n", .{@errorName(e)});
+            try stderr.print("tw-ninja: parse error: {s}\n{}", .{ @errorName(e), e });
             break;
         };
 
-        last_page = parsed.value.meta.last_page;
+        total = parsed.value.meta.pagination.total_pages;
 
         for (parsed.value.data) |task_raw| {
             // Skip done tasks (status_id 4)
@@ -160,7 +158,7 @@ fn run(
             }
             if (client_filter) |cf| {
                 if (task_raw.client) |c| {
-                    if (c.display_name) |cn| {
+                    if (c.name) |cn| {
                         if (!std.mem.eql(u8, cn, cf)) continue;
                     } else continue;
                 } else continue;
@@ -171,13 +169,98 @@ fn run(
     }
 }
 
+const Envelope = struct {
+    data: []NinjaTaskRaw,
+    meta: struct {
+        pagination: struct {
+            total: u32,
+            count: u32,
+            per_page: u32,
+            current_page: u32,
+            total_pages: u32,
+        },
+    },
+};
+
+test "in_task_raw" {
+    const task =
+        \\{
+        \\  "id": "Opnel5aKBz",
+        \\  "user_id": "Opnel5aKBz",
+        \\  "assigned_user_id": "Opnel5aKBz",
+        \\  "client_id": "Opnel5aKBz",
+        \\  "invoice_id": "Opnel5aKBz",
+        \\  "project_id": "Opnel5aKBz",
+        \\  "number": "TASK-123",
+        \\  "time_log": "[[1,2],[3,4]]",
+        \\  "is_running": true,
+        \\  "is_deleted": true,
+        \\  "task_status_id": "Opnel5aKBz",
+        \\  "description": "A wonder task to work on",
+        \\  "duration": 3600,
+        \\  "due_date": "2024-01-31",
+        \\  "estimated_duration": 7200,
+        \\  "task_status_order": 4,
+        \\  "rate": 10,
+        \\  "custom_value1": "2022-10-10",
+        \\  "custom_value2": "$1100",
+        \\  "custom_value3": "I need help",
+        \\  "custom_value4": "INV-3343",
+        \\  "is_date_based": true,
+        \\  "calculated_start_date": "2022-10-10",
+        \\  "invoice_documents": true,
+        \\  "created_at": 1434342123,
+        \\  "updated_at": 1434342123,
+        \\  "archived_at": 1434342123,
+        \\  "hash": "a1b2c3d4e5f6",
+        \\  "meta": {},
+        \\  "status_id": "Opnel5aKBz",
+        \\  "status_order": 1,
+        \\  "status_sort_order": 1,
+        \\  "tags": [
+        \\    {
+        \\      "id": "Opnel5aKBz",
+        \\      "name": "Urgent",
+        \\      "color": "#FF0000"
+        \\    }
+        \\  ],
+        \\  "date": "2024-01-15"
+        \\}
+    ;
+    var a = std.heap.ArenaAllocator.init(tst.allocator);
+    defer a.deinit();
+    const t = try std.json.parseFromSlice(NinjaTaskRaw, a.allocator(), task, .{
+        .ignore_unknown_fields = true,
+    });
+    var bw: [65536]u8 = @splat(0);
+    var stdout_fw = Io.File.stdout().writer(tst.io, &bw);
+    const stdout = &stdout_fw.interface;
+    try stdout_fw.flush();
+
+    var ebw: [4096]u8 = @splat(0);
+    var stderr_fw = Io.File.stderr().writer(tst.io, &ebw);
+    const stderr = &stderr_fw.interface;
+    try emitNinjaTask(tst.allocator, tst.io, t.value, stdout, stderr);
+    try stderr_fw.flush();
+
+    var len = bw.len;
+    while (len > 0 and bw[len - 1] == 0) len -= 1;
+    try tst.expectEqualSlices(u8,
+        \\{"description":"A wonder task to work on","status":"pending","entry":"19700101T000001Z","source":"ninja","source_id":"Opnel5aKBz"}
+        \\
+    , bw[0..len]);
+    len = ebw.len;
+    while (len > 0 and ebw[len - 1] == 0) len -= 1;
+    try tst.expectEqualSlices(u8, "", ebw[0..len]);
+}
 const NinjaTaskRaw = struct {
     id: []const u8,
     description: ?[]const u8 = null,
     status_id: ?[]const u8 = null,
     time_log: ?std.json.Value = null,
     project: ?struct { name: ?[]const u8 = null } = null,
-    client: ?struct { display_name: ?[]const u8 = null } = null,
+    client: ?struct { name: ?[]const u8 = null } = null,
+    client_id: ?[]const u8 = null,
 };
 
 fn emitNinjaTask(
@@ -203,14 +286,20 @@ fn emitNinjaTask(
 
     // Build annotations: client name
     var annotations: ?[]tw.Annotation = null;
-    defer if (annotations) |a| allocator.free(a);
+    defer if (annotations) |a| {
+        for (a) |ann| {
+            allocator.free(ann.entry);
+            allocator.free(ann.description);
+        }
+        allocator.free(a);
+    };
     if (task_raw.client) |c| {
-        if (c.display_name) |cn| {
+        if (c.name) |cn| {
             const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
             const entry_str = try allocator.dupe(u8, &entry_ts);
-            defer allocator.free(entry_str);
+            // defer allocator.free(entry_str);
             const ann_desc = try std.fmt.allocPrint(allocator, "Client: {s}", .{cn});
-            defer allocator.free(ann_desc);
+            // defer allocator.free(ann_desc);
             const ann = try allocator.alloc(tw.Annotation, 1);
             ann[0] = .{ .entry = entry_str, .description = ann_desc };
             annotations = ann;
@@ -220,7 +309,10 @@ fn emitNinjaTask(
     // Extract first time_log start epoch
     var entry_str: ?[]const u8 = null;
     defer if (entry_str) |e| allocator.free(e);
-    if (task_raw.time_log) |tl| {
+    if (task_raw.time_log) |log| {
+        const tlp = try std.json.parseFromSlice(std.json.Value, allocator, log.string, .{});
+        defer tlp.deinit();
+        const tl = tlp.value;
         if (tl == .array and tl.array.items.len > 0) {
             const first = tl.array.items[0];
             if (first == .array and first.array.items.len > 0) {

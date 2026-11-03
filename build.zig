@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target   = b.standardTargetOptions(.{});
+    const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const tool_opt = b.option([]const u8, "tool", "Build a specific adapter (default: all)");
@@ -34,18 +34,25 @@ pub fn build(b: *std.Build) void {
         root_mod.addImport("twsync", twsync);
 
         const exe = b.addExecutable(.{
-            .name        = adapter.name,
+            .name = adapter.name,
             .root_module = root_mod,
         });
         b.installArtifact(exe);
-
+        const t = b.addTest(.{ .root_module = root_mod });
+        const t_run = b.addRunArtifact(t);
         const run = b.addRunArtifact(exe);
         if (b.args) |args| run.addArgs(args);
+        if (b.args) |args| t_run.addArgs(args);
         const run_step = b.step(
             b.fmt("run-{s}", .{adapter.name}),
             b.fmt("Run {s}", .{adapter.name}),
         );
+        const test_run_step = b.step(
+            b.fmt("test-{s}", .{adapter.name}),
+            b.fmt("Test {s}", .{adapter.name}),
+        );
         run_step.dependOn(&run.step);
+        test_run_step.dependOn(&t_run.step);
     }
 
     // Unit tests for the twsync library (no external I/O; safe to run in CI)
