@@ -47,13 +47,12 @@
           ./nixpkgs
         ];
       };
-      mkAdapter = name: optimize:
+      mkAdapter = name:
         env.package {
           pname = name;
           inherit version;
           src = buildSrc;
-          zigBuildFlags =
-            lib.optional (optimize != null) "-Doptimize=${optimize}";
+          zigBuildFlags = ["-Doptimize=ReleaseSafe"];
           meta = {
             description = "Taskwarrior adapter: ${name}";
             homepage = "https://github.com/tsunaminoai/task-aggregator";
@@ -76,13 +75,13 @@
         builtins.listToAttrs
         (map (n: {
             name = n;
-            value = mkAdapter n "ReleaseSafe";
+            value = mkAdapter n;
           })
           adapters)
         // {
           default = pkgs.symlinkJoin {
             name = "tw-aggregators";
-            paths = map mkAdapter adapters "ReleaseSafe";
+            paths = map mkAdapter adapters;
           };
         };
 
