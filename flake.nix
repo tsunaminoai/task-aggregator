@@ -2,25 +2,27 @@
   description = "Taskwarrior external task aggregators";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
     zig2nix.url = "github:Cloudef/zig2nix";
   };
 
   outputs = {
     self,
-    nixpkgs,
-    flake-utils,
     zig2nix,
     ...
-  }:
+  }: let
+    version = self.shortRev or self.dirtyShortRev or "dev";
+    flake-utils = zig2nix.inputs.flake-utils;
+  in (
     flake-utils.lib.eachDefaultSystem (system: let
-      pkgs = import nixpkgs {inherit system;};
+      env = zig2nix.outputs.zig-env.${system} {
+        zig = zig2nix.packages.${system}."zig-0_17_0";
+      };
+      pkgs = env.pkgs;
+      lib = pkgs.lib;
 
       # zig2nix exposes packages as flat names: zig-0_16_0, zls-0_16_0, etc.
-      zig = zig2nix.packages.${system}."zig-0_17_0";
       # zls = zig2nix.packages.${system}."zls-0_17_0";
-      zls = pkgs.zls;
+      # zls = pkgs.zls;
 
       adapters = [
         "tw-gh"
@@ -29,23 +31,29 @@
         "tw-ninja"
         # "tw-reminders"
       ];
-
-      mkAdapter = name:
-        pkgs.stdenv.mkDerivation {
+      zonLock =
+        if builtins.readFile ./build.zig.zon2json-lock == ""
+        then throw "build.zig.zon2json-lock is empty — regenerate it with `update-zon` inside `nix develop` and commit the result"
+        else ./build.zig.zon2json-lock;
+      buildSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./build.zig
+          ./build.zig.zon
+          ./build.zig.zon2json-lock
+          ./lib
+          ./adapters
+          ./hooks
+          ./nixpkgs
+        ];
+      };
+      mkAdapter = name: optimize:
+        env.package {
           pname = name;
-          version = "0.1.0";
-          src = ./.;
-          nativeBuildInputs = [zig.hook pkgs.git];
-          zigBuildFlags = ["-Dtool=${name}" "-p zig-out"];
-          # Zig needs a writable global cache dir during the Nix sandbox build
-          preBuild = ''
-            export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)
-          '';
-          doCheck = false;
-
-          checkPhase = ''
-            $out/bin/${name} --help > /dev/null
-          '';
+          inherit version;
+          src = buildSrc;
+          zigBuildFlags =
+            lib.optional (optimize != null) "-Doptimize=${optimize}";
           meta = {
             description = "Taskwarrior adapter: ${name}";
             homepage = "https://github.com/tsunaminoai/task-aggregator";
@@ -61,30 +69,39 @@
               then pkgs.lib.platforms.darwin
               else pkgs.lib.platforms.unix;
           };
+          zigBuildZonLock = zonLock;
         };
     in {
       packages =
         builtins.listToAttrs
         (map (n: {
             name = n;
-            value = mkAdapter n;
+            value = mkAdapter n "ReleaseSafe";
           })
           adapters)
         // {
           default = pkgs.symlinkJoin {
             name = "tw-aggregators";
-            paths = map mkAdapter adapters;
+            paths = map mkAdapter adapters "ReleaseSafe";
           };
         };
 
       devShells.default = pkgs.mkShell {
         packages = [
-          zig
-          zls
+          env.zig
+          env.zls
           pkgs.taskwarrior3
           pkgs.jq
           pkgs.gh
           pkgs.nixpkgs-fmt
+          (pkgs.writeShellApplication {
+            name = "update-zon";
+            text = ''
+              ${env.zig2nix}/bin/zon2json build.zig.zon
+              ${env.zig2nix}/bin/zon2lock build.zig.zon
+              ${env.zig2nix}/bin/zon2nix build.zig.zon
+            '';
+          })
         ];
         shellHook = ''
           echo "task-aggregator dev shell (zig $(zig version))"
@@ -103,8 +120,9 @@
         builtins.listToAttrs
         (map (n: {
             name = n;
-            value = mkAdapter n;
+            value = mkAdapter n "Debug";
           })
           checkAdapters);
-    });
+    })
+  );
 }
