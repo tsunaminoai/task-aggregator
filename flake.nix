@@ -18,8 +18,9 @@
       pkgs = import nixpkgs {inherit system;};
 
       # zig2nix exposes packages as flat names: zig-0_16_0, zls-0_16_0, etc.
-      zig = zig2nix.packages.${system}."zig-0_16_0";
-      zls = zig2nix.packages.${system}."zls-0_16_0";
+      zig = zig2nix.packages.${system}."zig-0_17_0";
+      # zls = zig2nix.packages.${system}."zls-0_17_0";
+      zls = pkgs.zls;
 
       adapters = [
         "tw-gh"

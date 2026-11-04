@@ -3,13 +3,13 @@ const Array = std.ArrayList;
 const Allocator = std.mem.Allocator;
 const tst = std.testing;
 const math = std.math;
-const Io = std.Io;
+const sio = std.Io;
 
 const tw = @import("twsync");
 
 const VERSION = "0.1.0";
 
-fn printHelp(prog: []const u8, writer: *std.Io.Writer) !void {
+fn printHelp(prog: []const u8, writer: *sio.Writer) !void {
     try writer.print(
         \\Usage: {s} [flags]
         \\
@@ -25,7 +25,7 @@ fn printHelp(prog: []const u8, writer: *std.Io.Writer) !void {
     , .{prog});
 }
 
-fn printVersion(writer: *std.Io.Writer) !void {
+fn printVersion(writer: *sio.Writer) !void {
     try writer.print("{s}\n", .{VERSION});
 }
 
@@ -35,11 +35,11 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var bw: [65536]u8 = undefined;
-    var stdout_fw = Io.File.stdout().writer(io, &bw);
+    var stdout_fw = sio.File.stdout().writer(io, &bw);
     const stdout = &stdout_fw.interface;
 
     var ebw: [4096]u8 = undefined;
-    var stderr_fw = Io.File.stderr().writer(io, &ebw);
+    var stderr_fw = sio.File.stderr().writer(io, &ebw);
     const stderr = &stderr_fw.interface;
 
     if (args.len >= 2) {
@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    io: sio,
     env: *std.process.Environ.Map,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -233,12 +233,12 @@ test "in_task_raw" {
         .ignore_unknown_fields = true,
     });
     var bw: [65536]u8 = @splat(0);
-    var stdout_fw = Io.File.stdout().writer(tst.io, &bw);
+    var stdout_fw = sio.File.stdout().writer(tst.io, &bw);
     const stdout = &stdout_fw.interface;
     try stdout_fw.flush();
 
     var ebw: [4096]u8 = @splat(0);
-    var stderr_fw = Io.File.stderr().writer(tst.io, &ebw);
+    var stderr_fw = sio.File.stderr().writer(tst.io, &ebw);
     const stderr = &stderr_fw.interface;
     try emitNinjaTask(tst.allocator, tst.io, t.value, stdout, stderr);
     try stderr_fw.flush();

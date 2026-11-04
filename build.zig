@@ -41,8 +41,8 @@ pub fn build(b: *std.Build) void {
         const t = b.addTest(.{ .root_module = root_mod });
         const t_run = b.addRunArtifact(t);
         const run = b.addRunArtifact(exe);
-        if (b.args) |args| run.addArgs(args);
-        if (b.args) |args| t_run.addArgs(args);
+        run.addPassthruArgs();
+        t_run.addPassthruArgs();
         const run_step = b.step(
             b.fmt("run-{s}", .{adapter.name}),
             b.fmt("Run {s}", .{adapter.name}),
