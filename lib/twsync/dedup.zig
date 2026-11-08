@@ -6,15 +6,25 @@ pub const FindError = error{
     TaskExportFailed,
 };
 
-/// Check if a task with the given source_id already exists in Taskwarrior.
+/// An existing Taskwarrior task matched by source_id. All slices live in `arena`.
+pub const Existing = struct {
+    arena: std.heap.ArenaAllocator,
+    uuid: []const u8,
+    annotations: []task.Annotation,
+
+    pub fn deinit(self: *Existing) void {
+        self.arena.deinit();
+    }
+};
+
+/// Find an existing task by source_id and return its uuid and annotations.
 /// Runs: task export rc.json.array=off source_id:<id>
-/// Returns the existing UUID string if found, else null.
-/// Caller owns the returned slice (allocated with allocator).
-pub fn findExistingUuid(
+/// Returns null if no match. Caller must call `deinit` on the result.
+pub fn findExisting(
     allocator: std.mem.Allocator,
     io: std.Io,
     source_id: []const u8,
-) !?[]const u8 {
+) !?Existing {
     const filter = try std.fmt.allocPrint(allocator, "source_id:{s}", .{source_id});
     defer allocator.free(filter);
 
@@ -57,7 +67,7 @@ pub fn findExistingUuid(
     if (out.len == 0 or std.mem.eql(u8, out, "[]")) return null;
 
     // task export rc.json.array=off emits one JSON object per line.
-    // Parse the first object and extract "uuid".
+    // Parse the first object only.
     const first_line = blk: {
         if (std.mem.indexOf(u8, out, "\n")) |nl| {
             break :blk out[0..nl];
@@ -65,12 +75,35 @@ pub fn findExistingUuid(
         break :blk out;
     };
 
-    // Use an arena for the parsed task; we only need the UUID slice.
     var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const t = task.Task.fromJson(arena.allocator(), first_line) catch return null;
-    if (t.uuid) |uuid| {
-        return try allocator.dupe(u8, uuid);
-    }
-    return null;
+    // The JSON parser may borrow string slices from its input, and that input
+    // (stdout_buf) is freed on return, so parse from an arena-owned copy.
+    const owned = arena.allocator().dupe(u8, first_line) catch |err| {
+        arena.deinit();
+        return err;
+    };
+    const t = task.Task.fromJson(arena.allocator(), owned) catch {
+        arena.deinit();
+        return null;
+    };
+    const uuid = t.uuid orelse {
+        arena.deinit();
+        return null;
+    };
+    return Existing{
+        .arena = arena,
+        .uuid = uuid,
+        .annotations = t.annotations orelse &.{},
+    };
+}
+
+/// Convenience wrapper: returns only the uuid. Caller owns the returned slice.
+pub fn findExistingUuid(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source_id: []const u8,
+) !?[]const u8 {
+    var ex = (try findExisting(allocator, io, source_id)) orelse return null;
+    defer ex.deinit();
+    return try allocator.dupe(u8, ex.uuid);
 }

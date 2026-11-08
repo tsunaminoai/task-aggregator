@@ -3,11 +3,14 @@
 
   inputs = {
     zig2nix.url = "github:Cloudef/zig2nix";
+    # beads issue tracker (bd); same source as ~/code/nix/nix-flake-final.
+    beads.url = "github:gastownhall/beads";
   };
 
   outputs = {
     self,
     zig2nix,
+    beads,
     ...
   }: let
     version = self.shortRev or self.dirtyShortRev or "dev";
@@ -93,6 +96,7 @@
           pkgs.jq
           pkgs.gh
           pkgs.nixpkgs-fmt
+          beads.packages.${system}.default # bd: issue tracking (.beads/)
           (pkgs.writeShellApplication {
             name = "update-zon";
             text = ''

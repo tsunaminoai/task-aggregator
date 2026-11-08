@@ -27,6 +27,10 @@ pub const Task = struct {
     source_id: ?[]const u8 = null,
     source_url: ?[]const u8 = null,
     gh_repo: ?[]const u8 = null,
+    // tw-ninja billing fields: total logged seconds across closed time_log entries,
+    // and the Invoice Ninja client name.
+    ninja_secs: ?i64 = null,
+    client: ?[]const u8 = null,
 
     pub fn toJson(self: Task, allocator: std.mem.Allocator) ![]u8 {
         return std.json.Stringify.valueAlloc(allocator, self, .{

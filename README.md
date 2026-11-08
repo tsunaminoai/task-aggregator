@@ -235,6 +235,28 @@ NINJA_TOKEN=xxx tw-ninja | task import
 NINJA_TOKEN=xxx NINJA_URL=https://ninja.example.com tw-ninja | task import
 ```
 
+**Time logs for billing:** each task carries `ninja_secs`, the sum of its closed
+`time_log` entries (running entries are skipped), and `client` with the client
+name. Billable seconds per client can be totalled from the task database:
+
+```sh
+task client:"Acme" export | jq '[.[].ninja_secs // 0] | add / 3600'
+```
+
+Each closed block also becomes an annotation, keyed by its start time, so the
+per-block breakdown shows in `task info`:
+
+```
+ninja: 2023-11-14 22:13 to 2023-11-14 23:13 (1.00h) review
+```
+
+Sync owns every annotation whose text starts with `ninja: `. Those are rewritten
+on each run, and blocks removed in Invoice Ninja disappear. Your own annotations
+are kept. Running blocks are skipped until they close.
+
+Whether every time-log entry is billable is not yet verified against the live
+API. The current code counts all closed entries.
+
 ---
 
 ## Taskwarrior UDAs
@@ -251,6 +273,8 @@ cat taskrc-snippet.conf >> ~/.taskrc
 | `source_id` | e.g. `owner/repo#42`, task UUID | all adapters |
 | `source_url` | URL to original item | tw-gh, tw-mstodo, tw-outlook-cal |
 | `gh_repo` | `owner/repo` | tw-gh only |
+| `ninja_secs` | total seconds logged (closed `time_log` entries) | tw-ninja only |
+| `client` | Invoice Ninja client name | tw-ninja only |
 
 > `tw-outlook-cal` uses `source=mstodo` since it shares the same Microsoft Graph token and writeback path as `tw-mstodo`.
 

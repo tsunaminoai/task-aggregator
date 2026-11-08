@@ -131,11 +131,12 @@ fn run(
 
         // Parse the response envelope
 
+        // Fail loudly: a silent break here would exit 0 with a partial import.
         const parsed = std.json.parseFromSlice(Envelope, arena.allocator(), body, .{
             .ignore_unknown_fields = true,
         }) catch |e| {
-            try stderr.print("tw-ninja: parse error: {s}\n{}", .{ @errorName(e), e });
-            break;
+            try stderr.print("tw-ninja: parse error: {s} (page {d})\n", .{ @errorName(e), current_page });
+            return error.ParseError;
         };
 
         total = parsed.value.meta.pagination.total_pages;
@@ -246,7 +247,7 @@ test "in_task_raw" {
     var len = bw.len;
     while (len > 0 and bw[len - 1] == 0) len -= 1;
     try tst.expectEqualSlices(u8,
-        \\{"description":"A wonder task to work on","status":"pending","entry":"19700101T000001Z","source":"ninja","source_id":"Opnel5aKBz"}
+        \\{"description":"A wonder task to work on","status":"pending","annotations":[{"entry":"19700101T000001Z","description":"ninja: 1970-01-01 00:00 to 1970-01-01 00:00 (0.00h)"},{"entry":"19700101T000003Z","description":"ninja: 1970-01-01 00:00 to 1970-01-01 00:00 (0.00h)"}],"source":"ninja","source_id":"Opnel5aKBz","ninja_secs":2}
         \\
     , bw[0..len]);
     len = ebw.len;
@@ -270,11 +271,18 @@ fn emitNinjaTask(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, task_raw.id) catch |err| {
+    var existing = tw.dedup.findExisting(allocator, io, task_raw.id) catch |err| {
         stderr.print("tw-ninja: dedup error for {s}: {s}\n", .{ task_raw.id, @errorName(err) }) catch {};
         return;
     };
-    defer if (existing_uuid) |u| allocator.free(u);
+    defer if (existing) |*e| e.deinit();
+    const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
+    const existing_anns: []const tw.Annotation = if (existing) |e| e.annotations else &.{};
+
+    // Everything below that is per-emit lives in one arena.
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     // Strip HTML from description
     const raw_desc = task_raw.description orelse "(no description)";
@@ -284,58 +292,170 @@ fn emitNinjaTask(
     // Project name
     const project: ?[]const u8 = if (task_raw.project) |p| p.name else null;
 
-    // Build annotations: client name
-    var annotations: ?[]tw.Annotation = null;
-    defer if (annotations) |a| {
-        for (a) |ann| {
-            allocator.free(ann.entry);
-            allocator.free(ann.description);
-        }
-        allocator.free(a);
-    };
-    if (task_raw.client) |c| {
-        if (c.name) |cn| {
-            const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
-            const entry_str = try allocator.dupe(u8, &entry_ts);
-            // defer allocator.free(entry_str);
-            const ann_desc = try std.fmt.allocPrint(allocator, "Client: {s}", .{cn});
-            // defer allocator.free(ann_desc);
-            const ann = try allocator.alloc(tw.Annotation, 1);
-            ann[0] = .{ .entry = entry_str, .description = ann_desc };
-            annotations = ann;
-        }
-    }
+    // Client name is a UDA (not an annotation): annotations would be re-appended
+    // on every sync run.
+    const client_name: ?[]const u8 = if (task_raw.client) |c| c.name else null;
 
-    // Extract first time_log start epoch
-    var entry_str: ?[]const u8 = null;
-    defer if (entry_str) |e| allocator.free(e);
-    if (task_raw.time_log) |log| {
-        const tlp = try std.json.parseFromSlice(std.json.Value, allocator, log.string, .{});
-        defer tlp.deinit();
-        const tl = tlp.value;
-        if (tl == .array and tl.array.items.len > 0) {
-            const first = tl.array.items[0];
-            if (first == .array and first.array.items.len > 0) {
-                const start = first.array.items[0];
-                if (start == .integer) {
-                    const ts = tw.formatTimestamp(start.integer);
-                    entry_str = try allocator.dupe(u8, &ts);
-                }
-            }
-        }
-    }
+    // Billable time: sum of closed time_log entries. `entry` is deliberately NOT
+    // touched — it is the task's creation time, not the first time log.
+    const logged = try loggedSeconds(arena, task_raw.time_log);
+
+    // Taskwarrior replaces the whole annotation set on import, so send the
+    // user's own annotations back alongside this sync's block annotations.
+    const merged = try mergeAnnotations(arena, existing_anns, try blockAnnotations(arena, task_raw.time_log));
 
     const t = tw.Task{
         .uuid = existing_uuid,
         .description = desc,
         .project = project,
-        .entry = entry_str,
-        .annotations = annotations,
+        .annotations = merged,
         .source = "ninja",
         .source_id = task_raw.id,
+        .client = client_name,
+        .ninja_secs = logged,
     };
 
     try tw.importer.emit(allocator, stdout, t);
+}
+
+/// Annotation descriptions written by this adapter start with this prefix.
+/// Any existing annotation with it is replaced on every sync; others are kept.
+const NINJA_PREFIX = "ninja: ";
+/// Earlier builds wrote the client as an annotation. Those are replaced too.
+const LEGACY_CLIENT_PREFIX = "Client: ";
+
+fn isNinjaOwned(description: []const u8) bool {
+    return std.mem.startsWith(u8, description, NINJA_PREFIX) or
+        std.mem.startsWith(u8, description, LEGACY_CLIENT_PREFIX);
+}
+
+/// Keep the user's hand-written annotations and append this sync's block annotations.
+fn mergeAnnotations(
+    arena: std.mem.Allocator,
+    existing: []const tw.Annotation,
+    ninja: []const tw.Annotation,
+) ![]tw.Annotation {
+    var out: std.ArrayList(tw.Annotation) = .empty;
+    for (existing) |a| {
+        if (!isNinjaOwned(a.description)) try out.append(arena, a);
+    }
+    try out.appendSlice(arena, ninja);
+    return out.toOwnedSlice(arena);
+}
+
+/// Parse time_log into its array form. Accepts the JSON-encoded string the API
+/// returns or a raw array. Allocations go into `arena`. Returns null if absent
+/// or not an array.
+fn timeLogArray(arena: std.mem.Allocator, time_log: ?std.json.Value) !?std.json.Value {
+    const raw = time_log orelse return null;
+    const tl: std.json.Value = switch (raw) {
+        .string => |s| try std.json.parseFromSliceLeaky(std.json.Value, arena, s, .{}),
+        else => raw,
+    };
+    if (tl != .array) return null;
+    return tl;
+}
+
+/// A closed time_log block as [start, end, note?]. Running and malformed entries
+/// return null. The note is the optional third element (a string).
+const Block = struct { start: i64, end: i64, note: []const u8 };
+
+fn blockAt(entry: std.json.Value) ?Block {
+    if (entry != .array or entry.array.items.len < 2) return null;
+    const s = entry.array.items[0];
+    const e = entry.array.items[1];
+    if (s != .integer or e != .integer) return null;
+    if (e.integer <= 0 or e.integer <= s.integer) return null; // running or malformed
+    const note: []const u8 = if (entry.array.items.len >= 3 and entry.array.items[2] == .string)
+        entry.array.items[2].string
+    else
+        "";
+    return .{ .start = s.integer, .end = e.integer, .note = note };
+}
+
+/// Total seconds across closed time_log blocks. Returns null when there is no time_log.
+fn loggedSeconds(arena: std.mem.Allocator, time_log: ?std.json.Value) !?i64 {
+    const tl = (try timeLogArray(arena, time_log)) orelse return null;
+    var total: i64 = 0;
+    for (tl.array.items) |entry| {
+        if (blockAt(entry)) |b| total += b.end - b.start;
+    }
+    return total;
+}
+
+/// One annotation per closed time_log block. The entry timestamp is the block
+/// start, which keys the block so it stays stable across syncs.
+fn blockAnnotations(arena: std.mem.Allocator, time_log: ?std.json.Value) ![]tw.Annotation {
+    const tl = (try timeLogArray(arena, time_log)) orelse return &.{};
+    var out: std.ArrayList(tw.Annotation) = .empty;
+    for (tl.array.items) |entry| {
+        const b = blockAt(entry) orelse continue;
+        const start_ts = tw.formatTimestamp(b.start);
+        const end_ts = tw.formatTimestamp(b.end);
+        const hours = @as(f64, @floatFromInt(b.end - b.start)) / 3600.0;
+        const note_part: []const u8 = if (b.note.len > 0)
+            try std.fmt.allocPrint(arena, " {s}", .{b.note})
+        else
+            "";
+        const desc = try std.fmt.allocPrint(
+            arena,
+            "{s}{s}-{s}-{s} {s}:{s} to {s}-{s}-{s} {s}:{s} ({d:.2}h){s}",
+            .{
+                NINJA_PREFIX,
+                start_ts[0..4],  start_ts[4..6],  start_ts[6..8], start_ts[9..11], start_ts[11..13],
+                end_ts[0..4],    end_ts[4..6],    end_ts[6..8],   end_ts[9..11],   end_ts[11..13],
+                hours,
+                note_part,
+            },
+        );
+        try out.append(arena, .{
+            .entry = try arena.dupe(u8, &start_ts),
+            .description = desc,
+        });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+test "loggedSeconds string form, skips running entry" {
+    var a = std.heap.ArenaAllocator.init(tst.allocator);
+    defer a.deinit();
+    const v: std.json.Value = .{ .string = "[[100,160],[200,0],[300,330,\"x\",1]]" };
+    try tst.expectEqual(@as(?i64, 90), try loggedSeconds(a.allocator(), v));
+}
+
+test "loggedSeconds absent or null" {
+    try tst.expectEqual(@as(?i64, null), try loggedSeconds(tst.allocator, null));
+    try tst.expectEqual(@as(?i64, null), try loggedSeconds(tst.allocator, .null));
+}
+
+test "blockAnnotations keys on start and skips running blocks" {
+    var a = std.heap.ArenaAllocator.init(tst.allocator);
+    defer a.deinit();
+    const v: std.json.Value = .{ .string = "[[1700000000,1700003600,\"review\"],[1700010000,0]]" };
+    const anns = try blockAnnotations(a.allocator(), v);
+    try tst.expectEqual(@as(usize, 1), anns.len);
+    try tst.expectEqualStrings("20231114T221320Z", anns[0].entry);
+    try tst.expectEqualStrings(
+        "ninja: 2023-11-14 22:13 to 2023-11-14 23:13 (1.00h) review",
+        anns[0].description,
+    );
+}
+
+test "mergeAnnotations keeps user notes and replaces ninja ones" {
+    var a = std.heap.ArenaAllocator.init(tst.allocator);
+    defer a.deinit();
+    const existing = [_]tw.Annotation{
+        .{ .entry = "20230101T000000Z", .description = "my own note" },
+        .{ .entry = "20230102T000000Z", .description = "ninja: old block" },
+        .{ .entry = "20230103T000000Z", .description = "Client: Acme" },
+    };
+    const fresh = [_]tw.Annotation{
+        .{ .entry = "20231114T221320Z", .description = "ninja: new block" },
+    };
+    const merged = try mergeAnnotations(a.allocator(), &existing, &fresh);
+    try tst.expectEqual(@as(usize, 2), merged.len);
+    try tst.expectEqualStrings("my own note", merged[0].description);
+    try tst.expectEqualStrings("ninja: new block", merged[1].description);
 }
 
 /// Strip HTML tags from a string. Returns a newly allocated string.
@@ -393,13 +513,15 @@ fn httpGet(
         .{ .name = "X-Requested-With", .value = "XMLHttpRequest" },
     };
 
-    _ = try client.fetch(.{
+    const res = try client.fetch(.{
         .location = .{ .url = url },
         .method = method,
         .extra_headers = &extra,
         .payload = payload,
         .response_writer = &aw.writer,
     });
+    const code = @intFromEnum(res.status);
+    if (code < 200 or code >= 300) return error.HttpStatus;
 
     var body_list = aw.toArrayList();
     return body_list.toOwnedSlice(allocator) catch body_list.items;
