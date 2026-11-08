@@ -459,7 +459,7 @@ fn markComplete(
         });
         defer allocator.free(url);
 
-        const resp = try graph.request(allocator, client, .PATCH, url, auth_header, "{\"status\":\"completed\"}");
+        const resp = try graph.request(allocator, client, .PATCH, url, auth_header, "{\"status\":\"completed\"}", &.{});
         defer allocator.free(resp.body);
 
         if (resp.status >= 200 and resp.status < 300) return;

@@ -506,12 +506,14 @@ tw-outlook-cal [flags]
 
 Events are tagged `+calendar`. Due date = event start. Wait = start minus 1 hour (warn user to check in advance).
 
-**Status (open: `task-ag-a2i`):**
+**Status (`task-ag-ec1`, done locally, live check pending):**
 
-- Never refreshes the token. A run after expiry gets a 401 and exits 0 with no output.
-- Times are read as UTC, but Graph returns the mailbox timezone unless the request sends `Prefer: outlook.timezone="UTC"`. Due and wait times are off.
-- Events use `source=mstodo`. The hook then calls `tw-mstodo --writeback-complete` with an event id. Use `source=outlook` and a no-op hook branch.
-- `--calendar` is parsed and ignored. Empty subjects and cancelled events are not handled.
+- Refreshes the token through the shared Graph module, like tw-mstodo.
+- Sends `Prefer: outlook.timezone="UTC"`, so due and wait are real instants.
+- Events use `source=outlook`. The hook has a no-op `outlook` branch.
+- `--calendar <name>` resolves the name through `/me/calendars` and fails if no calendar matches.
+- Cancelled events are skipped, and an empty subject becomes `(no subject)`.
+- Limitation: all-day events take their date from the UTC start. For zones ahead of UTC, that can move an all-day event back a day.
 
 **Adversarial notes for Claude:**
 - Calendar view requires ISO 8601 with timezone offset, e.g. `2026-06-01T00:00:00.000Z`. Build this from `std.time.timestamp()`.

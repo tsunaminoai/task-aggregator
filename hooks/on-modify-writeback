@@ -21,5 +21,6 @@ if [ "$orig_status" != "completed" ] && [ "$new_status" = "completed" ]; then
     reminders) tw-reminders --complete "$sid" ;;
     ninja)     tw-ninja     --complete "$sid" ;;
     github)    : ;; # Intentionally no writeback — close GH issues manually
+    outlook)   : ;; # Calendar events are read-only here; there is no writeback
   esac
 fi

@@ -162,23 +162,31 @@ pub fn request(
     url: []const u8,
     auth_header: []const u8,
     payload: ?[]const u8,
+    extra: []const std.http.Header,
 ) !Response {
     var aw = std.Io.Writer.Allocating.init(allocator);
     defer aw.deinit();
 
-    const json_headers = [_]std.http.Header{
-        .{ .name = "Authorization", .value = auth_header },
-        .{ .name = "Accept", .value = "application/json" },
-        .{ .name = "Content-Type", .value = "application/json" },
-    };
-    const get_headers = [_]std.http.Header{
-        .{ .name = "Authorization", .value = auth_header },
-        .{ .name = "Accept", .value = "application/json" },
-    };
+    var headers_buf: [6]std.http.Header = undefined;
+    var n: usize = 0;
+    headers_buf[n] = .{ .name = "Authorization", .value = auth_header };
+    n += 1;
+    headers_buf[n] = .{ .name = "Accept", .value = "application/json" };
+    n += 1;
+    if (payload != null) {
+        headers_buf[n] = .{ .name = "Content-Type", .value = "application/json" };
+        n += 1;
+    }
+    if (n + extra.len > headers_buf.len) return error.TooManyHeaders;
+    for (extra) |h| {
+        headers_buf[n] = h;
+        n += 1;
+    }
+
     const res = try client.fetch(.{
         .location = .{ .url = url },
         .method = method,
-        .extra_headers = if (payload != null) &json_headers else &get_headers,
+        .extra_headers = headers_buf[0..n],
         .payload = payload,
         .response_writer = &aw.writer,
     });
@@ -198,7 +206,19 @@ pub fn graphGet(
     auth_header: []const u8,
     stderr: *std.Io.Writer,
 ) ![]u8 {
-    const resp = try request(allocator, client, .GET, url, auth_header, null);
+    return graphGetWith(allocator, client, url, auth_header, &.{}, stderr);
+}
+
+/// `graphGet` with extra request headers (for example `Prefer`).
+pub fn graphGetWith(
+    allocator: std.mem.Allocator,
+    client: *std.http.Client,
+    url: []const u8,
+    auth_header: []const u8,
+    extra: []const std.http.Header,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    const resp = try request(allocator, client, .GET, url, auth_header, null, extra);
     // errdefer covers every error return below, including the status check.
     errdefer allocator.free(resp.body);
     if (resp.status < 200 or resp.status >= 300) {

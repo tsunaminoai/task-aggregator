@@ -69,6 +69,7 @@ fn run(
     stderr: *std.Io.Writer,
 ) !void {
     var days: u32 = 14;
+    var calendar_name: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -77,8 +78,7 @@ fn run(
             days = std.fmt.parseInt(u32, args[i], 10) catch 14;
         } else if (std.mem.eql(u8, arg, "--calendar") and i + 1 < args.len) {
             i += 1;
-            // Primary calendar is used by default; named calendar not yet supported
-            _ = args[i];
+            calendar_name = args[i];
         }
     }
 
@@ -123,15 +123,25 @@ fn run(
     const end_iso = try formatIso8601(allocator, &end_ts);
     defer allocator.free(end_iso);
 
+    const cal_path = if (calendar_name) |name|
+        try resolveCalendarPath(allocator, &client, auth_header, name, stderr)
+    else
+        try allocator.dupe(u8, "/me/calendar");
+    defer allocator.free(cal_path);
+
+    // Graph returns times in the mailbox timezone unless asked otherwise. Ask for
+    // UTC so `due` and `wait` are real instants.
+    const utc_pref = [_]std.http.Header{.{ .name = "Prefer", .value = "outlook.timezone=\"UTC\"" }};
+
     var next_url: ?[]u8 = try std.fmt.allocPrint(
         allocator,
-        "{s}/me/calendar/calendarView?startDateTime={s}&endDateTime={s}&$top=100",
-        .{ graph.GRAPH_BASE, start_iso, end_iso },
+        "{s}{s}/calendarView?startDateTime={s}&endDateTime={s}&$top=100",
+        .{ graph.GRAPH_BASE, cal_path, start_iso, end_iso },
     );
 
     while (next_url) |url| {
         defer allocator.free(url);
-        const body = try graph.graphGet(allocator, &client, url, auth_header, stderr);
+        const body = try graph.graphGetWith(allocator, &client, url, auth_header, &utc_pref, stderr);
         defer allocator.free(body);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -150,6 +160,7 @@ fn run(
         };
 
         for (parsed.value) |event| {
+            if (event.isCancelled) continue;
             try emitEvent(allocator, io, event, stdout, stderr);
         }
 
@@ -160,10 +171,45 @@ fn run(
     }
 }
 
+/// Resolve a calendar display name to its Graph path (`/me/calendars/{id}`).
+/// Fails with CalendarNotFound rather than falling back to the primary calendar.
+fn resolveCalendarPath(
+    allocator: std.mem.Allocator,
+    client: *std.http.Client,
+    auth_header: []const u8,
+    name: []const u8,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    const body = try graph.graphGet(allocator, client, graph.GRAPH_BASE ++ "/me/calendars?$top=100", auth_header, stderr);
+    defer allocator.free(body);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const CalResp = struct {
+        value: []struct {
+            id: []const u8,
+            name: []const u8,
+        },
+    };
+    const parsed = std.json.parseFromSliceLeaky(CalResp, arena.allocator(), body, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.ParseError;
+
+    for (parsed.value) |cal| {
+        if (std.mem.eql(u8, cal.name, name)) {
+            return std.fmt.allocPrint(allocator, "/me/calendars/{s}", .{cal.id});
+        }
+    }
+    try stderr.print("tw-outlook-cal: no calendar named \"{s}\"\n", .{name});
+    try stderr.flush();
+    return error.CalendarNotFound;
+}
+
 const CalendarEvent = struct {
     id: []const u8,
     subject: []const u8,
     isAllDay: bool = false,
+    isCancelled: bool = false,
     start: struct {
         dateTime: []const u8,
         timeZone: ?[]const u8 = null,
@@ -229,13 +275,18 @@ fn emitEvent(
         tag_count = 2;
     }
 
+    // Taskwarrior rejects an empty description.
+    const description = if (event.subject.len > 0) event.subject else "(no subject)";
+
     const t = tw.Task{
         .uuid = existing_uuid,
-        .description = event.subject,
+        .description = description,
         .tags = tags[0..tag_count],
         .due = due_str,
         .wait = wait_str,
-        .source = "mstodo",
+        // Own source, so the writeback hook never sends an event id to tw-mstodo.
+        // Dedup matches on source_id alone, so existing events are updated, not duplicated.
+        .source = "outlook",
         .source_id = event.id,
         .source_url = event.webLink,
     };

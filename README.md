@@ -179,7 +179,7 @@ MSTODO_CLIENT_ID=xxx tw-mstodo --all-lists | task import
 
 ### tw-outlook-cal — Outlook Calendar
 
-Reuses the `tw-mstodo` token (`source` UDA value is `mstodo`). Run `tw-mstodo --auth` first.
+Reuses the `tw-mstodo` token and refreshes it the same way. Run `tw-mstodo --auth` first. Set `MSTODO_CLIENT_ID` too, because refresh needs it. Events get `source=outlook`, and times come from Graph in UTC.
 
 ```
 tw-outlook-cal [flags]
@@ -269,14 +269,14 @@ cat taskrc-snippet.conf >> ~/.taskrc
 
 | UDA | Values | Set by |
 | --- | --- | --- |
-| `source` | `github`, `mstodo`, `reminders`, `ninja` | all adapters |
+| `source` | `github`, `mstodo`, `outlook`, `reminders`, `ninja` | all adapters |
 | `source_id` | e.g. `owner/repo#42`, task UUID | all adapters |
 | `source_url` | URL to original item | tw-gh, tw-mstodo, tw-outlook-cal |
 | `gh_repo` | `owner/repo` | tw-gh only |
 | `ninja_secs` | total seconds logged (closed `time_log` entries) | tw-ninja only |
 | `client` | Invoice Ninja client name | tw-ninja only |
 
-> `tw-outlook-cal` uses `source=mstodo` since it shares the same Microsoft Graph token and writeback path as `tw-mstodo`.
+> `tw-outlook-cal` uses `source=outlook`. Its events are read-only, so the hook has no writeback for them.
 
 ---
 
