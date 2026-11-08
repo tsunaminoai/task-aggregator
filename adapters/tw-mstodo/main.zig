@@ -1,9 +1,9 @@
 const std = @import("std");
 const tw = @import("twsync");
+const graph = tw.graph;
 const Io = std.Io;
 
 const VERSION = "0.1.0";
-const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 
 fn printHelp(prog: []const u8, writer: *std.Io.Writer) !void {
     try writer.print(
@@ -62,122 +62,6 @@ pub fn main(init: std.process.Init) !void {
     try stderr.flush();
 }
 
-const TokenData = struct {
-    access_token: []const u8,
-    refresh_token: ?[]const u8 = null,
-    token_type: []const u8 = "Bearer",
-    expires_at: i64 = 0,
-};
-
-fn getTokenFilePath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
-    if (env.get("MSTODO_TOKEN_FILE")) |p| return allocator.dupe(u8, p);
-    const home = env.get("HOME") orelse "/tmp";
-    return std.fmt.allocPrint(allocator, "{s}/.config/tw-mstodo/token.json", .{home});
-}
-
-fn loadToken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !TokenData {
-    const content = try std.Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        allocator,
-        .limited(64 * 1024),
-    );
-    defer allocator.free(content);
-    const parsed = try std.json.parseFromSlice(TokenData, allocator, content, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    return .{
-        .access_token = try allocator.dupe(u8, parsed.value.access_token),
-        .refresh_token = if (parsed.value.refresh_token) |r| try allocator.dupe(u8, r) else null,
-        .token_type = try allocator.dupe(u8, parsed.value.token_type),
-        .expires_at = parsed.value.expires_at,
-    };
-}
-
-fn saveToken(io: std.Io, allocator: std.mem.Allocator, path: []const u8, token: TokenData) !void {
-    // Ensure parent directory exists
-    const dir_path = std.fs.path.dirname(path) orelse ".";
-    std.Io.Dir.createDirAbsolute(io, dir_path, .default_dir) catch |e| if (e != error.PathAlreadyExists) return e;
-
-    const json = try std.json.Stringify.valueAlloc(allocator, token, .{});
-    defer allocator.free(json);
-
-    // Write with permissions 0o600 (owner read/write only)
-    try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = json,
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
-    });
-}
-
-fn freeToken(allocator: std.mem.Allocator, token: *TokenData) void {
-    allocator.free(token.access_token);
-    if (token.refresh_token) |r| allocator.free(r);
-    allocator.free(token.token_type);
-}
-
-fn refreshToken(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    client: *std.http.Client,
-    client_id: []const u8,
-    tenant_id: []const u8,
-    token: *TokenData,
-) !void {
-    const refresh_tok = token.refresh_token orelse return error.NoRefreshToken;
-    const url = try std.fmt.allocPrint(
-        allocator,
-        "https://login.microsoftonline.com/{s}/oauth2/v2.0/token",
-        .{tenant_id},
-    );
-    defer allocator.free(url);
-
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "client_id={s}&refresh_token={s}&grant_type=refresh_token&scope=Tasks.ReadWrite+Calendars.Read+offline_access",
-        .{ client_id, refresh_tok },
-    );
-    defer allocator.free(payload);
-
-    var aw = std.Io.Writer.Allocating.init(allocator);
-    defer aw.deinit();
-
-    const result = try client.fetch(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .extra_headers = &.{
-            .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
-        },
-        .payload = payload,
-        .response_writer = &aw.writer,
-    });
-    _ = result;
-
-    var body_list = aw.toArrayList();
-    defer body_list.deinit(allocator);
-
-    const TokenResp = struct {
-        access_token: []const u8,
-        refresh_token: ?[]const u8 = null,
-        expires_in: ?i64 = null,
-        token_type: ?[]const u8 = null,
-    };
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const parsed = try std.json.parseFromSlice(TokenResp, arena.allocator(), body_list.items, .{
-        .ignore_unknown_fields = true,
-    });
-
-    freeToken(allocator, token);
-    token.* = .{
-        .access_token = try allocator.dupe(u8, parsed.value.access_token),
-        .refresh_token = if (parsed.value.refresh_token) |r| try allocator.dupe(u8, r) else null,
-        .token_type = try allocator.dupe(u8, parsed.value.token_type orelse "Bearer"),
-        .expires_at = std.Io.Timestamp.now(io, .real).toSeconds() + (parsed.value.expires_in orelse 3600),
-    };
-}
-
 fn runDeviceFlow(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -185,7 +69,7 @@ fn runDeviceFlow(
     client_id: []const u8,
     tenant_id: []const u8,
     stderr: *std.Io.Writer,
-) !TokenData {
+) !graph.TokenData {
     const device_url = try std.fmt.allocPrint(
         allocator,
         "https://login.microsoftonline.com/{s}/oauth2/v2.0/devicecode",
@@ -195,22 +79,26 @@ fn runDeviceFlow(
 
     const payload = try std.fmt.allocPrint(
         allocator,
-        "client_id={s}&scope=Tasks.ReadWrite+Calendars.Read+offline_access",
-        .{client_id},
+        "client_id={s}&scope={s}",
+        .{ client_id, graph.SCOPES },
     );
     defer allocator.free(payload);
 
     var aw = std.Io.Writer.Allocating.init(allocator);
     defer aw.deinit();
-    _ = try client.fetch(.{
+    const dc_res = try client.fetch(.{
         .location = .{ .url = device_url },
         .method = .POST,
         .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" }},
         .payload = payload,
         .response_writer = &aw.writer,
     });
-    var device_body = aw.toArrayList();
-    defer device_body.deinit(allocator);
+    if (dc_res.status.class() != .success) {
+        try stderr.print("tw-mstodo: device code request failed: HTTP {d}\n", .{@intFromEnum(dc_res.status)});
+        try stderr.flush();
+        return error.DeviceFlowFailed;
+    }
+    const device_body = aw.written();
 
     const DeviceCode = struct {
         device_code: []const u8,
@@ -221,10 +109,9 @@ fn runDeviceFlow(
     };
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const dc_parsed = try std.json.parseFromSlice(DeviceCode, arena.allocator(), device_body.items, .{
+    const dc = try std.json.parseFromSliceLeaky(DeviceCode, arena.allocator(), device_body, .{
         .ignore_unknown_fields = true,
     });
-    const dc = dc_parsed.value;
 
     try stderr.print(
         \\tw-mstodo: Open {s} and enter code: {s}
@@ -241,8 +128,9 @@ fn runDeviceFlow(
     defer allocator.free(token_url);
 
     const deadline = std.Io.Timestamp.now(io, .real).toSeconds() + dc.expires_in;
+    var interval = dc.interval;
     while (std.Io.Timestamp.now(io, .real).toSeconds() < deadline) {
-        try std.Io.sleep(io, .{ .nanoseconds = @as(i96, @intCast(dc.interval)) * std.time.ns_per_s }, .real);
+        try std.Io.sleep(io, .{ .nanoseconds = @as(i96, @intCast(interval)) * std.time.ns_per_s }, .real);
 
         const poll_payload = try std.fmt.allocPrint(
             allocator,
@@ -260,8 +148,7 @@ fn runDeviceFlow(
             .payload = poll_payload,
             .response_writer = &aw2.writer,
         });
-        var poll_body = aw2.toArrayList();
-        defer poll_body.deinit(allocator);
+        const poll_body = aw2.written();
 
         const TokenResp = struct {
             access_token: ?[]const u8 = null,
@@ -273,19 +160,29 @@ fn runDeviceFlow(
         };
         var arena2 = std.heap.ArenaAllocator.init(allocator);
         defer arena2.deinit();
-        const tr = try std.json.parseFromSlice(TokenResp, arena2.allocator(), poll_body.items, .{
+        const tr = try std.json.parseFromSliceLeaky(TokenResp, arena2.allocator(), poll_body, .{
             .ignore_unknown_fields = true,
         });
 
-        if (tr.value.access_token) |at| {
+        if (tr.access_token) |at| {
             return .{
                 .access_token = try allocator.dupe(u8, at),
-                .refresh_token = if (tr.value.refresh_token) |r| try allocator.dupe(u8, r) else null,
-                .token_type = try allocator.dupe(u8, tr.value.token_type orelse "Bearer"),
-                .expires_at = std.Io.Timestamp.now(io, .real).toSeconds() + (tr.value.expires_in orelse 3600),
+                .refresh_token = if (tr.refresh_token) |r| try allocator.dupe(u8, r) else null,
+                .token_type = try allocator.dupe(u8, tr.token_type orelse "Bearer"),
+                .expires_at = std.Io.Timestamp.now(io, .real).toSeconds() + (tr.expires_in orelse 3600),
             };
         }
-        // "authorization_pending" is normal — keep polling
+
+        const code = tr.@"error" orelse "unknown_error";
+        switch (graph.classifyPollError(code)) {
+            .pending => {},
+            .slow_down => interval += 5,
+            .fatal => {
+                try stderr.print("tw-mstodo: device authorization failed: {s}\n", .{code});
+                try stderr.flush();
+                return error.DeviceFlowFailed;
+            },
+        }
     }
     return error.DeviceFlowTimeout;
 }
@@ -323,7 +220,7 @@ fn run(
         }
     }
 
-    const token_path = try getTokenFilePath(allocator, env);
+    const token_path = try graph.tokenFilePath(allocator, env);
     defer allocator.free(token_path);
 
     var client = std.http.Client{ .allocator = allocator, .io = io };
@@ -331,49 +228,44 @@ fn run(
 
     if (want_auth) {
         var token = try runDeviceFlow(allocator, io, &client, client_id, tenant_id, stderr);
-        defer freeToken(allocator, &token);
-        try saveToken(io, allocator, token_path, token);
+        defer graph.freeToken(allocator, &token);
+        try graph.saveToken(io, allocator, token_path, token);
         try stderr.print("tw-mstodo: authentication successful, token saved to {s}\n", .{token_path});
         try stderr.flush();
         return;
     }
 
-    // Load + refresh token
-    var token = loadToken(io, allocator, token_path) catch {
+    var token = graph.loadToken(io, allocator, token_path) catch {
         try stderr.print("tw-mstodo: no token found, run: tw-mstodo --auth\n", .{});
         return error.NoToken;
     };
-    defer freeToken(allocator, &token);
+    defer graph.freeToken(allocator, &token);
 
-    if (std.Io.Timestamp.now(io, .real).toSeconds() >= token.expires_at - 60) {
-        try refreshToken(allocator, io, &client, client_id, tenant_id, &token);
-        try saveToken(io, allocator, token_path, token);
-    }
+    graph.ensureFresh(allocator, io, &client, client_id, tenant_id, token_path, &token) catch |err| {
+        try stderr.print("tw-mstodo: token refresh failed ({s}); run: tw-mstodo --auth\n", .{@errorName(err)});
+        try stderr.flush();
+        return err;
+    };
 
     const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token.access_token});
     defer allocator.free(auth_header);
 
-    // Handle writeback
     if (writeback_id) |id| {
         try markComplete(allocator, &client, auth_header, id, stderr);
         return;
     }
 
-    // Fetch all lists
     const lists = try fetchLists(allocator, &client, auth_header, stderr);
-    defer {
-        for (lists) |lst| {
-            allocator.free(lst.id);
-            allocator.free(lst.displayName);
-        }
-        allocator.free(lists);
-    }
+    defer freeLists(allocator, lists);
 
     for (lists) |lst| {
         if (list_filters.items.len > 0) {
             var found = false;
             for (list_filters.items) |f| {
-                if (std.mem.eql(u8, lst.displayName, f)) { found = true; break; }
+                if (std.mem.eql(u8, lst.displayName, f)) {
+                    found = true;
+                    break;
+                }
             }
             if (!found) continue;
         }
@@ -386,14 +278,22 @@ const MsList = struct {
     displayName: []u8,
 };
 
+fn freeLists(allocator: std.mem.Allocator, lists: []MsList) void {
+    for (lists) |lst| {
+        allocator.free(lst.id);
+        allocator.free(lst.displayName);
+    }
+    allocator.free(lists);
+}
+
 fn fetchLists(
     allocator: std.mem.Allocator,
     client: *std.http.Client,
     auth_header: []const u8,
     stderr: *std.Io.Writer,
 ) ![]MsList {
-    const url = GRAPH_BASE ++ "/me/todo/lists";
-    const body = try graphGet(allocator, client, url, auth_header);
+    const url = graph.GRAPH_BASE ++ "/me/todo/lists";
+    const body = try graph.graphGet(allocator, client, url, auth_header, stderr);
     defer allocator.free(body);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -405,19 +305,28 @@ fn fetchLists(
             displayName: []const u8,
         },
     };
-    const parsed = std.json.parseFromSlice(ListsResp, arena.allocator(), body, .{
+    const parsed = std.json.parseFromSliceLeaky(ListsResp, arena.allocator(), body, .{
         .ignore_unknown_fields = true,
     }) catch |e| {
         try stderr.print("tw-mstodo: parse lists error: {s}\n", .{@errorName(e)});
-        return &.{};
+        return error.ParseError;
     };
 
-    const result = try allocator.alloc(MsList, parsed.value.value.len);
-    for (parsed.value.value, 0..) |lst, idx| {
+    const result = try allocator.alloc(MsList, parsed.value.len);
+    var built: usize = 0;
+    errdefer {
+        for (result[0..built]) |lst| {
+            allocator.free(lst.id);
+            allocator.free(lst.displayName);
+        }
+        allocator.free(result);
+    }
+    for (parsed.value, 0..) |lst, idx| {
         result[idx] = .{
             .id = try allocator.dupe(u8, lst.id),
             .displayName = try allocator.dupe(u8, lst.displayName),
         };
+        built += 1;
     }
     return result;
 }
@@ -444,20 +353,18 @@ fn fetchListTasks(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
+    // %20 for spaces: an unencoded space makes Graph reject the URL.
     const initial_url = try std.fmt.allocPrint(
         allocator,
-        "{s}/me/todo/lists/{s}/tasks?$filter=status ne 'completed'&$top=100",
-        .{ GRAPH_BASE, list_id },
+        "{s}/me/todo/lists/{s}/tasks?$filter=status%20ne%20'completed'&$top=100",
+        .{ graph.GRAPH_BASE, list_id },
     );
     defer allocator.free(initial_url);
 
     var next_url: ?[]u8 = try allocator.dupe(u8, initial_url);
     while (next_url) |url| {
         defer allocator.free(url);
-        const body = graphGet(allocator, client, url, auth_header) catch |e| {
-            try stderr.print("tw-mstodo: GET tasks error: {s}\n", .{@errorName(e)});
-            break;
-        };
+        const body = try graph.graphGet(allocator, client, url, auth_header, stderr);
         defer allocator.free(body);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -467,18 +374,18 @@ fn fetchListTasks(
             value: []MsTask,
             @"@odata.nextLink": ?[]const u8 = null,
         };
-        const parsed = std.json.parseFromSlice(TasksResp, arena.allocator(), body, .{
+        const parsed = std.json.parseFromSliceLeaky(TasksResp, arena.allocator(), body, .{
             .ignore_unknown_fields = true,
         }) catch |e| {
             try stderr.print("tw-mstodo: parse tasks error: {s}\n", .{@errorName(e)});
-            break;
+            return error.ParseError;
         };
 
-        for (parsed.value.value) |ms_task| {
+        for (parsed.value) |ms_task| {
             try emitMsTask(allocator, io, ms_task, list_name, stdout, stderr);
         }
 
-        next_url = if (parsed.value.@"@odata.nextLink") |nl|
+        next_url = if (parsed.@"@odata.nextLink") |nl|
             try allocator.dupe(u8, nl)
         else
             null;
@@ -493,9 +400,11 @@ fn emitMsTask(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
+    // A failed lookup must stop the run. Emitting anyway would create a duplicate.
     const existing_uuid = tw.dedup.findExistingUuid(allocator, io, ms_task.id) catch |err| {
-        stderr.print("tw-mstodo: dedup error: {s}\n", .{@errorName(err)}) catch {};
-        return;
+        try stderr.print("tw-mstodo: dedup error: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return err;
     };
     defer if (existing_uuid) |u| allocator.free(u);
 
@@ -505,12 +414,11 @@ fn emitMsTask(
         break :blk .M;
     } else null;
 
-    // Due date — treat as noon UTC if timezone unclear
+    // Due date: treat as noon UTC, since the timeZone field is not used yet.
     var due_str: ?[]const u8 = null;
     defer if (due_str) |d| allocator.free(d);
     if (ms_task.dueDateTime) |ddt| {
         const dt = ddt.dateTime;
-        // "2026-06-30T12:00:00.0000000" — strip to first 19 chars
         if (dt.len >= 10) {
             const date_part = dt[0..10]; // YYYY-MM-DD
             due_str = try std.fmt.allocPrint(allocator, "{s}{s}{s}T120000Z", .{
@@ -533,37 +441,34 @@ fn emitMsTask(
     try tw.importer.emit(allocator, stdout, t);
 }
 
+/// Marks a task complete. A task id is only unique within its list, and the
+/// source_id does not record the list, so PATCH each list until one accepts it.
 fn markComplete(
     allocator: std.mem.Allocator,
     client: *std.http.Client,
     auth_header: []const u8,
-    source_id: []const u8,
+    task_id: []const u8,
     stderr: *std.Io.Writer,
 ) !void {
-    // Full writeback requires storing list_id alongside source_id in the UDA.
-    // For now, PATCH using a known pattern — MS Graph needs both list and task IDs.
-    _ = allocator;
-    _ = client;
-    _ = auth_header;
-    try stderr.print("tw-mstodo: writeback for {s} not fully implemented (requires list_id)\n", .{source_id});
-}
+    const lists = try fetchLists(allocator, client, auth_header, stderr);
+    defer freeLists(allocator, lists);
 
-fn graphGet(
-    allocator: std.mem.Allocator,
-    client: *std.http.Client,
-    url: []const u8,
-    auth_header: []const u8,
-) ![]u8 {
-    var aw = std.Io.Writer.Allocating.init(allocator);
-    defer aw.deinit();
-    _ = try client.fetch(.{
-        .location = .{ .url = url },
-        .extra_headers = &.{
-            .{ .name = "Authorization", .value = auth_header },
-            .{ .name = "Accept", .value = "application/json" },
-        },
-        .response_writer = &aw.writer,
-    });
-    var body_list = aw.toArrayList();
-    return body_list.toOwnedSlice(allocator) catch body_list.items;
+    for (lists) |lst| {
+        const url = try std.fmt.allocPrint(allocator, "{s}/me/todo/lists/{s}/tasks/{s}", .{
+            graph.GRAPH_BASE, lst.id, task_id,
+        });
+        defer allocator.free(url);
+
+        const resp = try graph.request(allocator, client, .PATCH, url, auth_header, "{\"status\":\"completed\"}");
+        defer allocator.free(resp.body);
+
+        if (resp.status >= 200 and resp.status < 300) return;
+        if (resp.status == 404) continue; // not in this list
+        try graph.reportStatus(stderr, resp.status, resp.body);
+        return error.WritebackFailed;
+    }
+
+    try stderr.print("tw-mstodo: task {s} not found in any list\n", .{task_id});
+    try stderr.flush();
+    return error.TaskNotFound;
 }

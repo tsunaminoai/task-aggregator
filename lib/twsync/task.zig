@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const dedup = @import("dedup.zig");
 pub const importer = @import("importer.zig");
+pub const graph = @import("graph.zig");
 
 pub const Status = enum { pending, completed, deleted, waiting, recurring };
 pub const Priority = enum { H, M, L };

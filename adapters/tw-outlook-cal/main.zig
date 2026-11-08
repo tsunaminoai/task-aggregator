@@ -1,9 +1,9 @@
 const std = @import("std");
 const tw = @import("twsync");
+const graph = tw.graph;
 const Io = std.Io;
 
 const VERSION = "0.1.0";
-const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 
 fn printHelp(prog: []const u8, writer: *std.Io.Writer) !void {
     try writer.print(
@@ -14,8 +14,8 @@ fn printHelp(prog: []const u8, writer: *std.Io.Writer) !void {
         \\  --help             Show this help
         \\  --version          Show version
         \\
-        \\Uses the same token as tw-mstodo.
-        \\Required env: MSTODO_CLIENT_ID
+        \\Uses the same token as tw-mstodo (run `tw-mstodo --auth` first).
+        \\Required env: MSTODO_CLIENT_ID (needed to refresh the token)
         \\Optional env: MSTODO_TOKEN_FILE
         \\
     , .{prog});
@@ -60,45 +60,6 @@ pub fn main(init: std.process.Init) !void {
     try stderr.flush();
 }
 
-const TokenData = struct {
-    access_token: []const u8,
-    refresh_token: ?[]const u8 = null,
-    token_type: []const u8 = "Bearer",
-    expires_at: i64 = 0,
-};
-
-fn getTokenFilePath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
-    if (env.get("MSTODO_TOKEN_FILE")) |p| return allocator.dupe(u8, p);
-    const home = env.get("HOME") orelse "/tmp";
-    return std.fmt.allocPrint(allocator, "{s}/.config/tw-mstodo/token.json", .{home});
-}
-
-fn loadToken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !TokenData {
-    const content = try std.Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        allocator,
-        .limited(64 * 1024),
-    );
-    defer allocator.free(content);
-    const parsed = try std.json.parseFromSlice(TokenData, allocator, content, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    return .{
-        .access_token = try allocator.dupe(u8, parsed.value.access_token),
-        .refresh_token = if (parsed.value.refresh_token) |r| try allocator.dupe(u8, r) else null,
-        .token_type = try allocator.dupe(u8, parsed.value.token_type),
-        .expires_at = parsed.value.expires_at,
-    };
-}
-
-fn freeToken(allocator: std.mem.Allocator, token: *TokenData) void {
-    allocator.free(token.access_token);
-    if (token.refresh_token) |r| allocator.free(r);
-    allocator.free(token.token_type);
-}
-
 fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -121,20 +82,34 @@ fn run(
         }
     }
 
-    const token_path = try getTokenFilePath(allocator, env);
-    defer allocator.free(token_path);
-
-    var token = loadToken(io, allocator, token_path) catch {
-        try stderr.print("tw-outlook-cal: no token found, run: tw-mstodo --auth\n", .{});
-        return error.NoToken;
+    const client_id = env.get("MSTODO_CLIENT_ID") orelse {
+        try stderr.print("tw-outlook-cal: MSTODO_CLIENT_ID environment variable is required\n", .{});
+        return error.MissingClientId;
     };
-    defer freeToken(allocator, &token);
+    const tenant_id = env.get("MSTODO_TENANT_ID") orelse "consumers";
 
-    const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token.access_token});
-    defer allocator.free(auth_header);
+    const token_path = try graph.tokenFilePath(allocator, env);
+    defer allocator.free(token_path);
 
     var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
+
+    var token = graph.loadToken(io, allocator, token_path) catch {
+        try stderr.print("tw-outlook-cal: no token found, run: tw-mstodo --auth\n", .{});
+        return error.NoToken;
+    };
+    defer graph.freeToken(allocator, &token);
+
+    // Refresh like tw-mstodo does. Access tokens expire within about an hour, and
+    // a timer run after that would otherwise get 401s and exit with no output.
+    graph.ensureFresh(allocator, io, &client, client_id, tenant_id, token_path, &token) catch |err| {
+        try stderr.print("tw-outlook-cal: token refresh failed ({s}); run: tw-mstodo --auth\n", .{@errorName(err)});
+        try stderr.flush();
+        return err;
+    };
+
+    const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token.access_token});
+    defer allocator.free(auth_header);
 
     // Build ISO 8601 start/end datetimes from current timestamp
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
@@ -143,7 +118,6 @@ fn run(
     const start_ts = tw.formatTimestamp(now);
     const end_ts = tw.formatTimestamp(end_secs);
 
-    // Convert "YYYYMMDDTHHmmssZ" to "YYYY-MM-DDTHH:mm:ss.000Z"
     const start_iso = try formatIso8601(allocator, &start_ts);
     defer allocator.free(start_iso);
     const end_iso = try formatIso8601(allocator, &end_ts);
@@ -152,15 +126,12 @@ fn run(
     var next_url: ?[]u8 = try std.fmt.allocPrint(
         allocator,
         "{s}/me/calendar/calendarView?startDateTime={s}&endDateTime={s}&$top=100",
-        .{ GRAPH_BASE, start_iso, end_iso },
+        .{ graph.GRAPH_BASE, start_iso, end_iso },
     );
 
     while (next_url) |url| {
         defer allocator.free(url);
-        const body = graphGet(allocator, &client, url, auth_header) catch |e| {
-            try stderr.print("tw-outlook-cal: GET error: {s}\n", .{@errorName(e)});
-            break;
-        };
+        const body = try graph.graphGet(allocator, &client, url, auth_header, stderr);
         defer allocator.free(body);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -170,18 +141,19 @@ fn run(
             value: []CalendarEvent,
             @"@odata.nextLink": ?[]const u8 = null,
         };
-        const parsed = std.json.parseFromSlice(EventsResp, arena.allocator(), body, .{
+        const parsed = std.json.parseFromSliceLeaky(EventsResp, arena.allocator(), body, .{
             .ignore_unknown_fields = true,
         }) catch |e| {
             try stderr.print("tw-outlook-cal: parse error: {s}\n", .{@errorName(e)});
-            break;
+            try stderr.flush();
+            return error.ParseError;
         };
 
-        for (parsed.value.value) |event| {
+        for (parsed.value) |event| {
             try emitEvent(allocator, io, event, stdout, stderr);
         }
 
-        next_url = if (parsed.value.@"@odata.nextLink") |nl|
+        next_url = if (parsed.@"@odata.nextLink") |nl|
             try allocator.dupe(u8, nl)
         else
             null;
@@ -208,8 +180,9 @@ fn emitEvent(
     stderr: *std.Io.Writer,
 ) !void {
     const existing_uuid = tw.dedup.findExistingUuid(allocator, io, event.id) catch |err| {
-        stderr.print("tw-outlook-cal: dedup error: {s}\n", .{@errorName(err)}) catch {};
-        return;
+        try stderr.print("tw-outlook-cal: dedup error: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return err;
     };
     defer if (existing_uuid) |u| allocator.free(u);
 
@@ -276,24 +249,4 @@ fn formatIso8601(allocator: std.mem.Allocator, ts: *const [16]u8) ![]u8 {
         ts[0..4], ts[4..6], ts[6..8],
         ts[9..11], ts[11..13], ts[13..15],
     });
-}
-
-fn graphGet(
-    allocator: std.mem.Allocator,
-    client: *std.http.Client,
-    url: []const u8,
-    auth_header: []const u8,
-) ![]u8 {
-    var aw = std.Io.Writer.Allocating.init(allocator);
-    defer aw.deinit();
-    _ = try client.fetch(.{
-        .location = .{ .url = url },
-        .extra_headers = &.{
-            .{ .name = "Authorization", .value = auth_header },
-            .{ .name = "Accept", .value = "application/json" },
-        },
-        .response_writer = &aw.writer,
-    });
-    var body_list = aw.toArrayList();
-    return body_list.toOwnedSlice(allocator) catch body_list.items;
 }
