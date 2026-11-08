@@ -346,6 +346,58 @@ GH_TOKEN=xxx zig build run-tw-gh -- --repo owner/repo | jq .
 
 ---
 
+## Home-manager module
+
+`homeModules.default` installs the adapters and wraps each one so its token is read from a file when it runs. No token goes into the environment or the Nix store.
+
+```nix
+# consumer flake
+imports = [ inputs.task-aggregator.homeModules.default ];
+
+programs.task-aggregator = {
+  enable = true;
+  github.tokenFile = config.sops.secrets."github/token".path;
+  ninja.tokenFile = config.sops.secrets."ninja/token".path;
+  mstodo.clientId = "<azure app registration id>";
+  # Optional: taskchampion sync server as a user service (Linux).
+  taskchampion = {
+    enable = true;
+    listen = "127.0.0.1:10222";
+    allowClientIds = [ "<client id>" ];
+  };
+};
+```
+
+`tokenFile` options are plain strings, not Nix path literals, so the file is never copied into the store. `--help` and `--version` run without reading any token.
+
+### Secrets with sops-nix
+
+The module does not depend on sops. Declare the secret in the consumer and pass its path:
+
+```nix
+sops.secrets = {
+  "github/token" = { };
+  "ninja/token" = { };
+};
+```
+
+Any file works (agenix, or a file you manage yourself). The sync server's client file for Taskwarrior itself is separate: keep it in sops as well, as in the consumer's `taskwarrior.nix`.
+
+## Checks
+
+`nix flake check` runs:
+
+| Check | What it covers |
+|---|---|
+| `tw-gh`, `tw-mstodo`, `tw-outlook-cal`, `tw-ninja` | each adapter builds in Debug |
+| `twsync-unit-tests` | `zig build test` and every `test-<adapter>` step |
+| `e2e-taskwarrior-import` | the Taskwarrior behaviour the adapters rely on: numeric `ninja_secs`, `source_id` lookup, annotation replacement, no duplicates on re-sync, and empty array clearing annotations |
+| `hm-module` | the module evaluates, wrappers read token files, the sync service is defined |
+
+Live API calls (GitHub, Microsoft Graph, Invoice Ninja) are not in the checks. They need real tokens.
+
+---
+
 ## Nixpkgs staging
 
 Per-adapter `package.nix` stubs live in `nixpkgs/pkgs/tools/task-management/`.

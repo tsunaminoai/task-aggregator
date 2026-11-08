@@ -77,6 +77,10 @@ The managed Beads block is task-tracking guidance, not permission to override re
 - **Minimal**: Keep tool instruction files as pointers to `bd prime`; use the same conservative git policy unless active instructions say otherwise.
 - **Team-maintainer**: Only when the repository explicitly opts in, agents may close beads, run quality gates, commit, and push as part of session close. A current "do not commit" or "do not push" instruction still wins.
 
+## Project Workflow
+
+Build, test, Nix checks, Taskwarrior sandbox rules, and the handoff format are in [docs/agent-workflow.md](docs/agent-workflow.md). Follow it for any change in this repo.
+
 ## Session Completion
 
 This protocol applies when ending a Beads implementation workflow. It is subordinate to explicit user, repository, and orchestrator instructions.

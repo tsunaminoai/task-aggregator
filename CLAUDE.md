@@ -1,6 +1,6 @@
 # CLAUDE.md — `task-aggregator` Build Session
 
-> **Goal**: Build `tsunaminoai/task-aggregator` — a monorepo of Zig 0.16.0 CLI adapters
+> **Goal**: Build `tsunaminoai/task-aggregator` — a monorepo of Zig 0.17.0 CLI adapters
 > that pull tasks from GitHub Issues, Microsoft Graph (To Do + Calendar), Apple Reminders,
 > and Invoice Ninja into Taskwarrior via `task import`. Packaged as a Nix flake with
 > nixpkgs-ready derivations.
@@ -8,16 +8,31 @@
 > **Session strategy**: Complete as much as possible in a single continuous session.
 > Read this file top to bottom before writing any code. Do not skip sections.
 
+## Current status (2026-11-08)
+
+This file is the original design. Where it disagrees with the code or with the beads items, the code and beads win. Update this section as things change.
+
+- **Built and checked locally:** all five adapters build on Zig 0.17.0. `zig build test` and each `test-<name>` pass. `nix flake check` passes. `om ci run --systems x86_64-linux` passes (build, lockfile, flake-check, `nix-format`, `unit-tests`).
+- **Done:** `tw-gh` (MVP per review). `tw-ninja` (MVP): billing via the `ninja_secs` UDA and `client` UDA, plus one annotation per closed time block (see 7.6).
+- **Open, in priority order:**
+  - `task-ag-a2i` tw-mstodo fixes (P1). Also covers tw-outlook-cal's token refresh and timezone bugs.
+  - `task-ag-qhs` tw-reminders rewrite (P1). The remctl design is wrong; see 7.5.
+  - `task-ag-0f0` and `task-ag-6ud`: wire `homeModules.default` and sops into the consumer flake.
+  - `task-ag-qe1` Ninja billing review. Needs one live API call.
+  - `task-ag-x7y` Timewarrior. `task-ag-8ot` tw-pwa overlap.
+- **Not done:** live imports (need the user's tokens), the GitHub push and `v0.1.0` tag, and nixpkgs staging (section 10 is stale).
+- **How to work here:** `docs/agent-workflow.md`, linked from `AGENTS.md`. Conventions are in section 15.
+
 ---
 
 ## 0. Constraints — Read These First, Violate None
 
-1. **Zig 0.16.0 only.** No 0.13, no 0.14, no master. Pin via zig2nix or nixpkgs `zig_0_16`.
+1. **Zig 0.17.0 only.** No 0.13, no 0.14, no master. Pin via zig2nix or nixpkgs `zig-0_17_0`.
 2. **No Python, no shell scripts for logic.** Shell is acceptable only for the `on-modify-writeback` hook and `nix run` glue. All ETL logic is Zig.
 3. **No baked-in secrets.** Every token/URL is an env var. Hard-coding any credential is a build failure.
 4. **Taskwarrior JSON protocol only.** Adapters write newline-delimited JSON to stdout. The caller pipes to `task import`. No adapter invokes `task` itself.
 5. **Idempotent imports.** Every adapter MUST query for an existing task by `source_id` UDA before emitting. Duplicate detection is not optional.
-6. **Nixpkgs-mergeable derivations.** All packages must pass `nix flake check`, have `meta` blocks, and use `zig.hook` + `zon2nix` for deps. No `fetchFromGitHub` inside a package that can be a flake input.
+6. **Nixpkgs-mergeable derivations.** All packages must pass `nix flake check`, have `meta` blocks, and build through zig2nix's `env.package` with the committed `build.zig.zon2json-lock` for dependencies (the repo has no Zig deps yet). No `fetchFromGitHub` inside a package that can be a flake input.
 7. **Private repo uncertainty.** `tsunaminoai/taskwarrior` was not found publicly. If it doesn't exist yet, implement `libtwsync` from scratch. Do not assume it exists.
 8. **macOS gating for Reminders.** `tw-reminders` must compile on Linux but exit 0 with a `stderr` message on non-Darwin. Use `builtin.os.tag` to gate at runtime.
 9. **No `std.heap.c_allocator`.** Use `std.heap.GeneralPurposeAllocator` or an arena. Justify allocator choice in a comment.
@@ -68,6 +83,8 @@ task-aggregator/
         └── main.zig
 ```
 
+The repo also has `nix/home-manager.nix` (the module), `docs/agent-workflow.md`, `AGENTS.md`, `.beads/` (issue tracker), and `.github/workflows/ci.yml`.
+
 ### 1.3 `.gitignore`
 
 ```
@@ -100,6 +117,10 @@ uda.source_url.type=string
 uda.source_url.label=Source URL
 uda.gh_repo.type=string
 uda.gh_repo.label=GitHub Repo
+uda.ninja_secs.type=numeric
+uda.ninja_secs.label=Logged Secs
+uda.client.type=string
+uda.client.label=Client
 ```
 
 ---
@@ -107,6 +128,8 @@ uda.gh_repo.label=GitHub Repo
 ## 3. Nix Flake (`flake.nix`)
 
 Write this **before** any Zig code so `nix develop` is available immediately.
+
+> **Superseded.** The flake in the repo is the source of truth. It adds the beads input, `homeModules.default`, `om.ci`, and the checks (section 15). Its packages use zig2nix `env.package`, not `zig.hook`. The template below is kept for history.
 
 ```nix
 {
@@ -123,7 +146,7 @@ Write this **before** any Zig code so `nix develop` is available immediately.
       let
         pkgs   = import nixpkgs { inherit system; };
         zigEnv = zig2nix.outputs.zigEnv.${system};
-        zig    = zigEnv.zig."0.16.0";   # MUST be 0.16.0 exactly
+        zig    = zigEnv.zig."0.17.0";   # MUST be 0.17.0 exactly
 
         adapters = [ "tw-gh" "tw-mstodo" "tw-outlook-cal" "tw-reminders" "tw-ninja" ];
 
@@ -179,8 +202,8 @@ Write this **before** any Zig code so `nix develop` is available immediately.
 ```
 
 **Adversarial notes for Claude:**
-- `zigEnv.zig."0.16.0"` — the quoted key is intentional; zig2nix uses version strings as attrset keys.
-- If zig2nix does not yet expose 0.16.0, fall back to `pkgs.zig_0_16` from nixpkgs unstable and use `pkgs.zig_0_16.hook` as the hook. Do not silently use a different version.
+- `zigEnv.zig."0.17.0"` — the quoted key is intentional; zig2nix uses version strings as attrset keys.
+- If zig2nix does not yet expose 0.17.0, fall back to `pkgs.zig_0_16` from nixpkgs unstable and use `pkgs.zig_0_16.hook` as the hook. Do not silently use a different version.
 - `flake-utils.lib.eachDefaultSystem` does NOT include `x86_64-windows`. That's fine.
 
 ---
@@ -238,13 +261,15 @@ pub fn build(b: *std.Build) void {
 ```
 
 **Adversarial notes for Claude:**
-- `b.path(b.fmt(...))` pattern — `b.fmt` returns a `[]const u8` owned by the build arena. This is correct in Zig 0.16.0.
+- `b.path(b.fmt(...))` pattern — `b.fmt` returns a `[]const u8` owned by the build arena. This is correct in Zig 0.17.0.
 - `b.addModule` replaces the old `b.createModule` from 0.12. Do not use `createModule`.
 - `exe.root_module.addImport` replaces `exe.addModule` from 0.13. Use the new form.
 
 ---
 
 ## 5. `build.zig.zon` — Dependency Manifest
+
+Current manifest: `name = .task_aggregator`, `version = "0.2.0"`, `minimum_zig_version = "0.17.0"`, a fixed fingerprint, and no dependencies. The lock is `build.zig.zon2json-lock`; regenerate it with `update-zon` in the dev shell. The template below is the original.
 
 Start with no external deps. Add as you need them. Template:
 
@@ -265,9 +290,9 @@ Start with no external deps. Add as you need them. Template:
 ```
 
 **Adversarial notes for Claude:**
-- Zig 0.16.0's standard library `std.json` is sufficient for this project. Do NOT add an external JSON library unless `std.json` genuinely cannot handle a use case. Justify any external dep in a code comment.
-- HTTP is available via `std.http.Client` in Zig 0.16.0. Use it. Do not pull in a third-party HTTP lib unless TLS SNI is broken (note any such issue explicitly).
-- `std.http.Client` in 0.16 uses `std.crypto.tls` — it handles HTTPS natively.
+- Zig 0.17.0's standard library `std.json` is sufficient for this project. Do NOT add an external JSON library unless `std.json` genuinely cannot handle a use case. Justify any external dep in a code comment.
+- HTTP is available via `std.http.Client` in Zig 0.17.0. Use it. Do not pull in a third-party HTTP lib unless TLS SNI is broken (note any such issue explicitly).
+- `std.http.Client` in 0.17 uses `std.crypto.tls` — it handles HTTPS natively.
 
 ---
 
@@ -284,10 +309,10 @@ Requirements:
 - `Task.Priority` enum with `H`, `M`, `L`
 - `Task.fromJson(allocator, json_str)` → `!Task` (for dedup response parsing)
 - Timestamps MUST be `"YYYYMMDDTHHmmssZ"` format (Taskwarrior's ISO 8601 variant). Write a `formatTimestamp(epoch_secs: i64) [16]u8` helper.
-- UDA fields (`source`, `source_id`, `source_url`, `gh_repo`) are plain `?[]const u8` on the struct and serialized with their exact UDA names as JSON keys.
+- UDA fields (`source`, `source_id`, `source_url`, `gh_repo`) are plain `?[]const u8` on the struct and serialized with their exact UDA names as JSON keys. `ninja_secs` (`?i64`) and `client` (`?[]const u8`) were added for tw-ninja billing.
 
 **Adversarial notes for Claude:**
-- `std.json.stringify` with a custom struct will skip `null` fields only if you use `std.json.stringifyAlloc` with `.emit_null_fields = false`. Verify this option name in Zig 0.16.0 stdlib; it may be `.omit_null_fields`. Use `@compileError` to catch if neither compiles.
+- `std.json.stringify` with a custom struct will skip `null` fields only if you use `std.json.stringifyAlloc` with `.emit_null_fields = false`. Verify this option name in Zig 0.17.0 stdlib; it may be `.omit_null_fields`. Use `@compileError` to catch if neither compiles.
 - UDA field names contain underscores and are not valid Zig identifiers for `@field` lookup — they ARE valid struct field names. No special handling needed.
 - Do not use `std.json.Value` / dynamic parsing for serialization. Use comptime-typed structs throughout.
 
@@ -298,10 +323,14 @@ Requirements:
 // Runs: task export rc.json.array=off source_id:<id>
 // Returns the existing UUID string if found, else null.
 // Caller owns the returned slice.
-pub fn findExistingUuid(
+pub fn findExisting(
     allocator: std.mem.Allocator,
+    io: std.Io,
     source_id: []const u8,
-) !?[]const u8
+) !?Existing
+
+// Existing = { arena, uuid, annotations }; call deinit. All slices live in the arena.
+// findExistingUuid(allocator, io, source_id) !?[]const u8 wraps it for uuid-only callers.
 ```
 
 Implementation notes:
@@ -311,7 +340,7 @@ Implementation notes:
 - The `task` binary must be on PATH. If not found, return error `TaskNotFound`.
 
 **Adversarial notes for Claude:**
-- `std.process.Child` in 0.16.0: use `.spawn()` then `.wait()`, reading stdout via `.stdout.?`. The `.collectOutput()` helper collects both streams — use it.
+- `std.process.Child` in 0.17.0: use `.spawn()` then `.wait()`, reading stdout via `.stdout.?`. The `.collectOutput()` helper collects both streams — use it.
 - `task export` may output `[]` (empty array) or nothing when no match. Both mean "not found."
 - Do NOT call `task export` with shell interpolation. Build the argv array directly: `&.{ "task", "export", "rc.json.array=off", filter_str }`.
 
@@ -445,6 +474,16 @@ tw-mstodo [flags]
 | `importance` (high/normal/low) | `priority` (H/M/L) |
 | list `displayName` | `project` |
 
+**Status (open: `task-ag-a2i`, P1):** known problems in the current code:
+
+- `--writeback-complete` is a stub. It prints "not fully implemented" and exits 0, so completions never reach MS To Do. Fix by PATCHing across lists, or by storing the list id.
+- A refresh response without `refresh_token` overwrites the saved one with nothing.
+- The device flow ignores `slow_down` and `authorization_declined` and polls until the deadline.
+- Graph calls do not check HTTP status. A 401 becomes a parse error and exit 0.
+- The `$filter` URL is not percent-encoded. Verify live.
+- Token directory creation is not recursive.
+- Refresh logic should be shared with tw-outlook-cal.
+
 **Adversarial notes for Claude:**
 - `dueDateTime` is an object `{ "dateTime": "...", "timeZone": "..." }`. The `dateTime` string is NOT UTC unless `timeZone` is `"UTC"`. Convert to UTC using the offset or treat as local noon UTC as a safe default.
 - `@odata.nextLink` is a full URL, not a path. Use it verbatim.
@@ -467,12 +506,21 @@ tw-outlook-cal [flags]
 
 Events are tagged `+calendar`. Due date = event start. Wait = start minus 1 hour (warn user to check in advance).
 
+**Status (open: `task-ag-a2i`):**
+
+- Never refreshes the token. A run after expiry gets a 401 and exits 0 with no output.
+- Times are read as UTC, but Graph returns the mailbox timezone unless the request sends `Prefer: outlook.timezone="UTC"`. Due and wait times are off.
+- Events use `source=mstodo`. The hook then calls `tw-mstodo --writeback-complete` with an event id. Use `source=outlook` and a no-op hook branch.
+- `--calendar` is parsed and ignored. Empty subjects and cancelled events are not handled.
+
 **Adversarial notes for Claude:**
 - Calendar view requires ISO 8601 with timezone offset, e.g. `2026-06-01T00:00:00.000Z`. Build this from `std.time.timestamp()`.
 - All-day events have `isAllDay: true` and `start.dateTime` at midnight UTC. Tag them `+allday` additionally.
 - Recurring event instances each appear as separate entries in `calendarView`. Use the `id` (not `seriesMasterId`) as `source_id` to avoid collapsing instances.
 
 ### 7.5 `tw-reminders` — Apple Reminders
+
+> **Correction (open: `task-ag-qhs`, P1).** The `remctl` design below is wrong. `remctl` is a Kerberos remote-command tool (github.com/rra/remctl). It has no Reminders commands, so the remctl path cannot work on a Mac, yet the current code still calls it. The replacement is undecided: osascript/JXA, a small EventKit helper, or the `reminders-cli` tool. Test on work-laptop-m4 (TCC prompts, list filter, due dates, notes, complete writeback). The flow and mapping below are the original intent.
 
 **macOS gate** — at the top of `main.zig`:
 
@@ -546,12 +594,15 @@ tw-ninja [flags]
 | `id` | `source_id` UDA |
 | `project.name` | `project` |
 | `"ninja"` | `source` UDA |
-| Client name from `client.display_name` | annotation `"Client: <name>"` |
-| First `time_log` entry start epoch | `entry` |
+| `client.name` | `client` UDA. Not an annotation, because annotations were re-appended on every sync. |
+| `time_log` closed blocks | `ninja_secs` (sum of seconds). One annotation per block: `entry` = block start, description `ninja: YYYY-MM-DD HH:MM to YYYY-MM-DD HH:MM (N.NNh) <note>`. Sync owns annotations starting with `ninja: ` and keeps the rest. |
+| `entry` | not set. It stays the creation time. |
+
+**Status:** MVP. The live API is unverified (needs `NINJA_TOKEN`). The billing review is `task-ag-qe1`.
 
 **Adversarial notes for Claude:**
 - Invoice Ninja `description` can contain HTML if entered via web UI. Strip tags: replace `<[^>]*>` patterns with empty string. Use `std.mem.indexOf` based loop, not regex (no regex in stdlib).
-- `time_log` is a JSON array of `[[start_epoch, end_epoch], ...]`. Extract `time_log[0][0]` if present.
+- `time_log` is a JSON-encoded string of `[[start, end, ...], ...]`; the raw array form is also accepted. Running blocks have `end` 0 and are skipped. The billable flag is unverified: `task-ag-qe1` asks for one live GET to confirm the shape.
 - Invoice Ninja v5 pagination: the response envelope is `{ "data": [...], "meta": { "current_page": 1, "last_page": 3, ... } }`. Page through until `current_page == last_page`.
 - `NINJA_URL` must have no trailing slash. Strip it: `std.mem.trimRight(u8, url, "/")`.
 
@@ -590,11 +641,15 @@ fi
 Install: `ln -s "$(pwd)/hooks/on-modify-writeback" ~/.task/hooks/on-modify-writeback`
 Make executable: `chmod +x hooks/on-modify-writeback`
 
+**Known issues:** the `ninja` branch calls `tw-ninja --complete`, which sends `PUT /api/v1/tasks/{id}` with `status_id` 4. That is unverified live. Calendar events must reach the no-op branch once tw-outlook-cal uses `source=outlook`.
+
 ---
 
 ## 9. Systemd / Launchd Automation
 
 ### 9.1 NixOS module snippet (for reference, not part of the package)
+
+> **Superseded for user services.** Use `homeModules.default` (`nix/home-manager.nix`). It wraps each adapter with its token file and can run the taskchampion sync server. The snippet below passes `--all-repos` and `--all-lists`, which the adapters do not implement.
 
 ```nix
 # In your NixOS configuration:
@@ -638,6 +693,8 @@ systemd.user.timers.tw-sync = {
 ---
 
 ## 10. Nixpkgs PR Staging
+
+> **Stale.** The `nixpkgs/` stubs were written for Zig 0.16 and use `fetchFromGitHub` and `zig_0_16`. Constraint 6 forbids `fetchFromGitHub` in packages that can be flake inputs, and the repo is on 0.17. Regenerate them before any PR.
 
 Each adapter gets its own PR. Layout for each in `nixpkgs/`:
 
@@ -708,10 +765,12 @@ nix run nixpkgs#zon2nix -- build.zig.zon > nixpkgs/pkgs/tools/task-management/tw
 
 Follow this exact order. Do not skip ahead. Each step has a verification command.
 
+**Status:** steps 1–5, 7, 12, and 13 are built and checked locally. Live runs for steps 6 and 8–10 need the user's tokens or a Mac. Steps 14–16 wait for the user (commit, push, nixpkgs).
+
 | Step | Task | Verify |
 |------|------|--------|
 | 1 | Write `flake.nix`, `build.zig`, `build.zig.zon` | `nix flake check --no-build` |
-| 2 | `nix develop` — confirm zig 0.16.0 is on PATH | `zig version` |
+| 2 | `nix develop` — confirm zig 0.17.0 is on PATH | `zig version` |
 | 3 | Write `lib/twsync/task.zig` | `zig build-lib lib/twsync/task.zig --name twsync` |
 | 4 | Write `lib/twsync/dedup.zig` + `importer.zig` | `zig build-lib lib/twsync/task.zig` (compiles transitively) |
 | 5 | Write `adapters/tw-gh/main.zig` skeleton (--help only) | `zig build tw-gh && ./zig-out/bin/tw-gh --help` |
@@ -735,15 +794,20 @@ When you hit a blocker, check here before changing approach.
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `zig2nix` doesn't expose `zig."0.16.0"` | Version not yet in zig2nix | Use `pkgs.zig_0_16` from nixpkgs unstable; adjust hook import |
+| `zig2nix` doesn't expose `zig."0.17.0"` | Version not yet in zig2nix | The current flake uses `zig2nix.packages.${system}."zig-0_17_0"` through `zig-env`; check with `nix flake show` |
 | `std.http.Client` TLS handshake fails | CA bundle not set in nix sandbox | Add `pkgs.cacert` to `nativeBuildInputs`; set `SSL_CERT_FILE` env |
 | `task export` returns nothing | UDA not in `.taskrc` | Remind user to run `task rc.confirm=no rc.verbose=nothing import < taskrc-snippet.conf` → NO, just `cat taskrc-snippet.conf >> ~/.taskrc` |
 | `remctl` not found | Not installed or not in PATH | Fall back to `osascript` path in `tw-reminders` |
 | MS Graph 401 on refresh | Token file corrupted | Delete token file; re-run `tw-mstodo --auth` |
-| Zig compile error on `b.fmt` | API change in 0.16 | Use `std.fmt.allocPrint(b.allocator, ...)` instead |
+| Zig compile error on `b.fmt` | API change in 0.17 | Use `std.fmt.allocPrint(b.allocator, ...)` instead |
 | `zig.hook` build fails with missing cache | `ZIG_GLOBAL_CACHE_DIR` unset | Set `ZIG_GLOBAL_CACHE_DIR = $(mktemp -d)` in `preBuild` hook |
 | nixpkgs PR reviewer requests `callPackage` | nixpkgs style | Wrap `package.nix` in a `callPackage` call in `all-packages.nix` |
 | Invoice Ninja HTML in description | Web UI entries | HTML strip loop: scan for `<`, skip to `>`, resume |
+| `task export` shows a numeric UDA as `3600.000000` | Taskwarrior stores numerics as floats | Compare with `\| floor` in scripts and tests |
+| `task import` drops annotations you omit | Import replaces the whole annotation set | Send the full set every time; `[]` clears it |
+| New file ignored by `nix flake check` | Flakes only see tracked files | `git add -N <file>` (stages nothing, commits nothing) |
+| `nix build` hangs on a builder | A remote builder is unreachable | Pass `--builders ""` |
+| `om ci gh-matrix` is empty | Omnix takes its systems from the command line | Pass `--systems x86_64-linux` |
 
 ---
 
@@ -760,6 +824,8 @@ When you hit a blocker, check here before changing approach.
 
 ## 14. Definition of Done
 
+**Status:** not met yet. Checked locally: `nix flake check` passes, the adapters build, and the unit tests pass. Not met: live imports and hook writeback (need tokens), mstodo writeback (`task-ag-a2i`), reminders (`task-ag-qhs`), nixpkgs staging (stale), and the GitHub push and `v0.1.0` tag (not done; waiting on the user).
+
 The session is complete when:
 
 - [ ] All 5 adapter binaries build with `nix build .#default`
@@ -772,6 +838,17 @@ The session is complete when:
 - [ ] `taskrc-snippet.conf` is committed and documented in README
 - [ ] nixpkgs staging directories exist for all 5 adapters
 - [ ] `tsunaminoai/task-aggregator` is pushed to GitHub with a tag `v0.1.0`
+
+## 15. Working Conventions (current)
+
+- Full workflow: `docs/agent-workflow.md`. Read it before changing code.
+- Build with `zig build`. Test with `zig build test` and `zig build test-<adapter>`. Adapter tests are not in `zig build test`.
+- Nix: `nix flake check --builders ""`. It takes minutes, so run it in the background. CI parity: `om ci run --systems x86_64-linux`.
+- Flakes only see tracked files, so `git add -N` new files. Do not commit unless the user asks.
+- Live services (GitHub, Microsoft Graph, Invoice Ninja) are run by the user with their tokens. Tokens are read from files and are never printed or committed.
+- Issues: `bd ready`, `bd update <id> --claim`, `bd close <id>`. Beads holds the open work list.
+
+---
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:cdcea925 -->
 ## Beads Issue Tracker
