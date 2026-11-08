@@ -581,12 +581,12 @@ tw-reminders [flags]
 tw-ninja [flags]
   --project-filter <name>   Only fetch tasks in this project
   --client-filter  <name>   Only fetch tasks for this client
-  --complete <id>           Mark task status_id=4 (done)
+  --complete <id>           Set the task's status to NINJA_DONE_STATUS_ID (required)
 ```
 
 **API flow:**
 1. `GET /api/v1/tasks?include=project,client&per_page=100` — paginate via `meta.current_page` / `meta.last_page` in response.
-2. Skip tasks where `status_id == 4` (archived/done).
+2. Skip tasks where `is_deleted` is true or `archived_at` is non-zero. `status_id` is an encoded string, and "done" is a company-defined status with no flag, so the adapter cannot infer done-ness from it.
 
 **Taskwarrior field mapping:**
 
@@ -597,14 +597,14 @@ tw-ninja [flags]
 | `project.name` | `project` |
 | `"ninja"` | `source` UDA |
 | `client.name` | `client` UDA. Not an annotation, because annotations were re-appended on every sync. |
-| `time_log` closed blocks | `ninja_secs` (sum of seconds). One annotation per block: `entry` = block start, description `ninja: YYYY-MM-DD HH:MM to YYYY-MM-DD HH:MM (N.NNh) <note>`. Sync owns annotations starting with `ninja: ` and keeps the rest. |
+| `time_log` closed blocks | `ninja_secs` (sum of billable seconds; blocks with billable `false` are excluded). One annotation per block (non-billable ones are marked `[non-billable]`): `entry` = block start, description `ninja: YYYY-MM-DD HH:MM to YYYY-MM-DD HH:MM (N.NNh) <note>`. Sync owns annotations starting with `ninja: ` and keeps the rest. |
 | `entry` | not set. It stays the creation time. |
 
 **Status:** MVP. The live API is unverified (needs `NINJA_TOKEN`). The billing review is `task-ag-qe1`.
 
 **Adversarial notes for Claude:**
 - Invoice Ninja `description` can contain HTML if entered via web UI. Strip tags: replace `<[^>]*>` patterns with empty string. Use `std.mem.indexOf` based loop, not regex (no regex in stdlib).
-- `time_log` is a JSON-encoded string of `[[start, end, ...], ...]`; the raw array form is also accepted. Running blocks have `end` 0 and are skipped. The billable flag is unverified: `task-ag-qe1` asks for one live GET to confirm the shape.
+- `time_log` is a JSON-encoded string of `[[start, end, description?, billable?], ...]`. Verified against Invoice Ninja's source (`TaskRepository`, `ProjectBurnUpService`, `Task::processLogsExpandedNotation`): a running block has `end` `false`, a missing billable flag means billable, and Ninja rounds end times when a task is saved, so the stored sums are what gets billed. A live GET is still needed to confirm the API output (see `task-ag-qe1`).
 - Invoice Ninja v5 pagination: the response envelope is `{ "data": [...], "meta": { "current_page": 1, "last_page": 3, ... } }`. Page through until `current_page == last_page`.
 - `NINJA_URL` must have no trailing slash. Strip it: `std.mem.trimRight(u8, url, "/")`.
 
@@ -643,7 +643,7 @@ fi
 Install: `ln -s "$(pwd)/hooks/on-modify-writeback" ~/.task/hooks/on-modify-writeback`
 Make executable: `chmod +x hooks/on-modify-writeback`
 
-**Known issues:** the `ninja` branch calls `tw-ninja --complete`, which sends `PUT /api/v1/tasks/{id}` with `status_id` 4. That is unverified live. Calendar events must reach the no-op branch once tw-outlook-cal uses `source=outlook`.
+**Known issues:** the `ninja` branch calls `tw-ninja --complete`, which sends `PUT /api/v1/tasks/{id}` with `status_id` set to `NINJA_DONE_STATUS_ID`. The hook's environment must set that variable. Unverified live. Calendar events must reach the no-op branch once tw-outlook-cal uses `source=outlook`.
 
 ---
 

@@ -20,6 +20,7 @@ fn printHelp(prog: []const u8, writer: *sio.Writer) !void {
         \\  --version                Show version
         \\
         \\Required env: NINJA_TOKEN
+        \\Required for --complete: NINJA_DONE_STATUS_ID (encoded id of your Done status)
         \\Optional env: NINJA_URL (default: https://invoicing.co)
         \\
     , .{prog});
@@ -107,7 +108,7 @@ fn run(
 
     // Handle --complete writeback
     if (complete_id) |id| {
-        try markComplete(allocator, &client, base_url, auth_header, id, stderr);
+        try markComplete(allocator, &client, base_url, auth_header, id, env.get("NINJA_DONE_STATUS_ID"), stderr);
         return;
     }
 
@@ -142,12 +143,10 @@ fn run(
         total = parsed.value.meta.pagination.total_pages;
 
         for (parsed.value.data) |task_raw| {
-            // Skip done tasks (status_id 4)
-            const status_id = if (task_raw.status_id) |s|
-                std.fmt.parseInt(u32, s, 10) catch 0
-            else
-                0;
-            if (status_id == 4) continue;
+            // status_id is an encoded hash, and "done" is a company-defined status
+            // with no flag, so done-ness cannot be read from it. Skip deleted and
+            // archived tasks only.
+            if (task_raw.is_deleted or (task_raw.archived_at orelse 0) != 0) continue;
 
             // Apply filters
             if (project_filter) |pf| {
@@ -257,7 +256,8 @@ test "in_task_raw" {
 const NinjaTaskRaw = struct {
     id: []const u8,
     description: ?[]const u8 = null,
-    status_id: ?[]const u8 = null,
+    is_deleted: bool = false,
+    archived_at: ?i64 = null,
     time_log: ?std.json.Value = null,
     project: ?struct { name: ?[]const u8 = null } = null,
     client: ?struct { name: ?[]const u8 = null } = null,
@@ -356,29 +356,46 @@ fn timeLogArray(arena: std.mem.Allocator, time_log: ?std.json.Value) !?std.json.
     return tl;
 }
 
-/// A closed time_log block as [start, end, note?]. Running and malformed entries
-/// return null. The note is the optional third element (a string).
-const Block = struct { start: i64, end: i64, note: []const u8 };
+/// A closed time_log block. Invoice Ninja stores entries as
+/// [start, end, description?, billable?]. The description is a string. The
+/// billable flag is a boolean, and a missing flag means billable (matches
+/// Invoice Ninja's own ProjectBurnUpService). A running block has end `false`
+/// (or 0) and is skipped.
+const Block = struct { start: i64, end: i64, note: []const u8, billable: bool };
 
 fn blockAt(entry: std.json.Value) ?Block {
     if (entry != .array or entry.array.items.len < 2) return null;
     const s = entry.array.items[0];
     const e = entry.array.items[1];
-    if (s != .integer or e != .integer) return null;
-    if (e.integer <= 0 or e.integer <= s.integer) return null; // running or malformed
+    if (s != .integer or e != .integer) return null; // `false` end (running) lands here
+    if (e.integer <= 0 or e.integer <= s.integer) return null; // malformed
     const note: []const u8 = if (entry.array.items.len >= 3 and entry.array.items[2] == .string)
         entry.array.items[2].string
     else
         "";
-    return .{ .start = s.integer, .end = e.integer, .note = note };
+    const billable = if (entry.array.items.len >= 4) truthy(entry.array.items[3]) else true;
+    return .{ .start = s.integer, .end = e.integer, .note = note, .billable = billable };
 }
 
-/// Total seconds across closed time_log blocks. Returns null when there is no time_log.
+/// PHP-style truthiness for the billable flag: `false`, `null`, and 0 are not billable.
+fn truthy(v: std.json.Value) bool {
+    return switch (v) {
+        .bool => |b| b,
+        .integer => |i| i != 0,
+        .null => false,
+        else => true,
+    };
+}
+
+/// Total billable seconds across closed time_log blocks. Non-billable blocks are
+/// excluded. Returns null when there is no time_log.
 fn loggedSeconds(arena: std.mem.Allocator, time_log: ?std.json.Value) !?i64 {
     const tl = (try timeLogArray(arena, time_log)) orelse return null;
     var total: i64 = 0;
     for (tl.array.items) |entry| {
-        if (blockAt(entry)) |b| total += b.end - b.start;
+        if (blockAt(entry)) |b| {
+            if (b.billable) total += b.end - b.start;
+        }
     }
     return total;
 }
@@ -393,8 +410,11 @@ fn blockAnnotations(arena: std.mem.Allocator, time_log: ?std.json.Value) ![]tw.A
         const start_ts = tw.formatTimestamp(b.start);
         const end_ts = tw.formatTimestamp(b.end);
         const hours = @as(f64, @floatFromInt(b.end - b.start)) / 3600.0;
-        const note_part: []const u8 = if (b.note.len > 0)
-            try std.fmt.allocPrint(arena, " {s}", .{b.note})
+        // Non-billable blocks stay visible (for review) but are marked, and they are
+        // not counted in ninja_secs.
+        const flag: []const u8 = if (b.billable) "" else " [non-billable]";
+        const note_part: []const u8 = if (b.note.len > 0 or !b.billable)
+            try std.fmt.allocPrint(arena, "{s} {s}", .{ flag, b.note })
         else
             "";
         const desc = try std.fmt.allocPrint(
@@ -421,6 +441,14 @@ test "loggedSeconds string form, skips running entry" {
     defer a.deinit();
     const v: std.json.Value = .{ .string = "[[100,160],[200,0],[300,330,\"x\",1]]" };
     try tst.expectEqual(@as(?i64, 90), try loggedSeconds(a.allocator(), v));
+}
+
+test "loggedSeconds excludes non-billable blocks and running blocks with end false" {
+    var a = std.heap.ArenaAllocator.init(tst.allocator);
+    defer a.deinit();
+    // [100,160] non-billable: skipped. [200,false] running: skipped. [300,330] has no flag: billable.
+    const v: std.json.Value = .{ .string = "[[100,160,\"lunch\",false],[200,false],[300,330]]" };
+    try tst.expectEqual(@as(?i64, 30), try loggedSeconds(a.allocator(), v));
 }
 
 test "loggedSeconds absent or null" {
@@ -475,22 +503,31 @@ fn stripHtml(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Sets the task's status to `done_status_id`. That is the encoded id of the
+/// company's Done status (NINJA_DONE_STATUS_ID), because the API takes status_id
+/// as an encoded string, not an integer.
 fn markComplete(
     allocator: std.mem.Allocator,
     client: *std.http.Client,
     base_url: []const u8,
     auth_header: []const u8,
     id: []const u8,
+    done_status_id: ?[]const u8,
     stderr: *std.Io.Writer,
 ) !void {
+    const status = done_status_id orelse {
+        try stderr.print("tw-ninja: NINJA_DONE_STATUS_ID is required for --complete (encoded id of your Done task status)\n", .{});
+        return error.MissingDoneStatus;
+    };
+
     const url = try std.fmt.allocPrint(allocator, "{s}/api/v1/tasks/{s}", .{ base_url, id });
     defer allocator.free(url);
 
-    const payload = "{\"status_id\":4}";
-    const body = httpGet(allocator, client, url, auth_header, payload) catch |err| {
-        try stderr.print("tw-ninja: writeback error: {s}\n", .{@errorName(err)});
-        return;
-    };
+    const payload = try std.fmt.allocPrint(allocator, "{{\"status_id\":\"{s}\"}}", .{status});
+    defer allocator.free(payload);
+
+    // Errors propagate, so a failed writeback exits non-zero.
+    const body = try httpGet(allocator, client, url, auth_header, payload);
     allocator.free(body);
 }
 

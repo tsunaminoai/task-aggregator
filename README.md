@@ -221,7 +221,7 @@ tw-reminders --lists "Personal,Work" | task import
 tw-ninja [flags]
   --project-filter <name>   Only tasks in this project
   --client-filter <name>    Only tasks for this client
-  --complete <id>           Mark task done (status_id=4)
+  --complete <id>           Set status to NINJA_DONE_STATUS_ID (required)
   --help / --version
 ```
 
@@ -232,6 +232,7 @@ tw-ninja [flags]
 
 ```sh
 NINJA_TOKEN=xxx tw-ninja | task import
+# Writeback (hook) also needs: NINJA_DONE_STATUS_ID=<encoded id of your Done status>
 NINJA_TOKEN=xxx NINJA_URL=https://ninja.example.com tw-ninja | task import
 ```
 
@@ -273,7 +274,7 @@ cat taskrc-snippet.conf >> ~/.taskrc
 | `source_id` | e.g. `owner/repo#42`, task UUID | all adapters |
 | `source_url` | URL to original item | tw-gh, tw-mstodo, tw-outlook-cal |
 | `gh_repo` | `owner/repo` | tw-gh only |
-| `ninja_secs` | total seconds logged (closed `time_log` entries) | tw-ninja only |
+| `ninja_secs` | billable seconds logged (closed, billable `time_log` entries) | tw-ninja only |
 | `client` | Invoice Ninja client name | tw-ninja only |
 
 > `tw-outlook-cal` uses `source=outlook`. Its events are read-only, so the hook has no writeback for them.
@@ -293,7 +294,7 @@ ln -s "$(pwd)/hooks/on-modify-writeback" ~/.task/hooks/on-modify-writeback
 |---|---|
 | `github` | **No writeback** — close issues manually |
 | `mstodo` | Marks task complete via MS Graph |
-| `ninja` | Sets `status_id=4` via Invoice Ninja API |
+| `ninja` | Sets the status to `NINJA_DONE_STATUS_ID` via Invoice Ninja API |
 | `reminders` | Calls `remctl complete <id>` |
 
 ---
