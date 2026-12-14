@@ -26,6 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # zig2nix runs zig under bwrap inside the Nix sandbox on Linux; Ubuntu
+      # 24.04 runners block unprivileged user namespaces via AppArmor, so bwrap
+      # dies with "setting up uid map: Permission denied".
+      - name: Allow unprivileged user namespaces (bwrap)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Build all adapters
@@ -69,13 +76,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # zig2nix runs zig under bwrap inside the Nix sandbox on Linux; Ubuntu
+      # 24.04 runners block unprivileged user namespaces via AppArmor, so bwrap
+      # dies with "setting up uid map: Permission denied".
+      - name: Allow unprivileged user namespaces (bwrap)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - uses: DeterminateSystems/nix-installer-action@v14
 
       - name: Run twsync unit tests
         run: nix develop --command zig build test
 
   # -------------------------------------------------------------------------
-  # Nix flake structure check (Linux only; no Zig build in the Nix sandbox)
+  # Nix flake check (Linux only). Full build, not --no-build: zig2nix derives
+  # the dependency set by import-from-derivation, which --no-build cannot run
+  # on an empty store. Builds the adapters, unit tests, e2e and hm-module checks.
   # -------------------------------------------------------------------------
   nix-check:
     name: Nix flake check
@@ -84,10 +100,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # zig2nix runs zig under bwrap inside the Nix sandbox on Linux; Ubuntu
+      # 24.04 runners block unprivileged user namespaces via AppArmor, so bwrap
+      # dies with "setting up uid map: Permission denied".
+      - name: Allow unprivileged user namespaces (bwrap)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - uses: DeterminateSystems/nix-installer-action@v14
 
-      - name: Check flake structure and meta blocks
-        run: nix flake check --no-build
+      - name: nix flake check
+        run: nix flake check -L
 
   # -------------------------------------------------------------------------
   # Integration smoke tests — only on push to main (secrets not available
@@ -102,6 +125,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # zig2nix runs zig under bwrap inside the Nix sandbox on Linux; Ubuntu
+      # 24.04 runners block unprivileged user namespaces via AppArmor, so bwrap
+      # dies with "setting up uid map: Permission denied".
+      - name: Allow unprivileged user namespaces (bwrap)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - uses: DeterminateSystems/nix-installer-action@v14
 

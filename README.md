@@ -4,6 +4,10 @@ Zig 0.16.0 CLI adapters that pull tasks from external sources into [Taskwarrior]
 
 Imports are **idempotent** — each adapter queries for an existing task by `source_id` before emitting, so running the same adapter twice updates existing tasks rather than creating duplicates.
 
+Imports **keep your edits**. `task import` replaces the whole task, so an adapter lays its fields over the existing task's exported JSON. It sets description, project, due, priority, `source*` fields and its own annotations; tags are merged. Your tags, scheduled date, dependencies, start time and notes survive. A task you completed or deleted in Taskwarrior is never re-emitted, so an import cannot reopen it.
+
+**Run imports on one host.** Dedup looks only at the local database. With taskchampion sync, two hosts importing between syncs each create a copy of the same item.
+
 ## Adapters
 
 | Binary | Source | Auth |
@@ -179,7 +183,7 @@ MSTODO_CLIENT_ID=xxx tw-mstodo --all-lists | task import
 
 ### tw-outlook-cal — Outlook Calendar
 
-Reuses the `tw-mstodo` token (`source` UDA value is `mstodo`). Run `tw-mstodo --auth` first.
+Reuses the `tw-mstodo` token and refreshes it the same way. Run `tw-mstodo --auth` first. Set `MSTODO_CLIENT_ID` too, because refresh needs it. Events get `source=outlook`, and times come from Graph in UTC.
 
 ```
 tw-outlook-cal [flags]
@@ -221,7 +225,7 @@ tw-reminders --lists "Personal,Work" | task import
 tw-ninja [flags]
   --project-filter <name>   Only tasks in this project
   --client-filter <name>    Only tasks for this client
-  --complete <id>           Mark task done (status_id=4)
+  --complete <id>           Set status to NINJA_DONE_STATUS_ID (required)
   --help / --version
 ```
 
@@ -232,8 +236,31 @@ tw-ninja [flags]
 
 ```sh
 NINJA_TOKEN=xxx tw-ninja | task import
+# Writeback (hook) also needs: NINJA_DONE_STATUS_ID=<encoded id of your Done status>
 NINJA_TOKEN=xxx NINJA_URL=https://ninja.example.com tw-ninja | task import
 ```
+
+**Time logs for billing:** each task carries `ninja_secs`, the sum of its closed
+`time_log` entries (running entries are skipped), and `client` with the client
+name. Billable seconds per client can be totalled from the task database:
+
+```sh
+task client:"Acme" export | jq '[.[].ninja_secs // 0] | add / 3600'
+```
+
+Each closed block also becomes an annotation, keyed by its start time, so the
+per-block breakdown shows in `task info`:
+
+```
+ninja: 2023-11-14 22:13 to 2023-11-14 23:13 (1.00h) review
+```
+
+Sync owns every annotation whose text starts with `ninja: `. Those are rewritten
+on each run, and blocks removed in Invoice Ninja disappear. Your own annotations
+are kept. Running blocks are skipped until they close.
+
+Whether every time-log entry is billable is not yet verified against the live
+API. The current code counts all closed entries.
 
 ---
 
@@ -247,18 +274,31 @@ cat taskrc-snippet.conf >> ~/.taskrc
 
 | UDA | Values | Set by |
 | --- | --- | --- |
-| `source` | `github`, `mstodo`, `reminders`, `ninja` | all adapters |
+| `source` | `github`, `mstodo`, `outlook`, `reminders`, `ninja` | all adapters |
 | `source_id` | e.g. `owner/repo#42`, task UUID | all adapters |
 | `source_url` | URL to original item | tw-gh, tw-mstodo, tw-outlook-cal |
 | `gh_repo` | `owner/repo` | tw-gh only |
+| `ninja_secs` | billable seconds logged (closed, billable `time_log` entries) | tw-ninja only |
+| `client` | Invoice Ninja client name | tw-ninja only |
+| `wb` | `done` once the completion was written back | tw-writeback, hook |
 
-> `tw-outlook-cal` uses `source=mstodo` since it shares the same Microsoft Graph token and writeback path as `tw-mstodo`.
+> `tw-outlook-cal` uses `source=outlook`. Its events are read-only, so the hook has no writeback for them.
 
 ---
 
-## Writeback hook
+## Writeback
 
-When you mark a task `done` in Taskwarrior, the hook propagates the completion back to the source system.
+### tw-writeback (recommended)
+
+Run on the importing host after `task sync` (the home-manager `sync` service does this). It finds completed tasks from a source with writeback and no `wb` value, completes them at the source, and sets `wb:done`. A completion made on any host reaches it through sync, so credentials live on one machine. Failures are retried on the next run.
+
+```sh
+scripts/tw-writeback
+```
+
+### Hook
+
+When you mark a task `done` in Taskwarrior, the hook propagates the completion back to the source system. It needs the adapters and their credentials on every host where you complete tasks. It never blocks `task done`: a failed writeback is logged and left for `tw-writeback`; a successful one sets `wb:done`.
 
 ```sh
 chmod +x hooks/on-modify-writeback
@@ -269,7 +309,7 @@ ln -s "$(pwd)/hooks/on-modify-writeback" ~/.task/hooks/on-modify-writeback
 |---|---|
 | `github` | **No writeback** — close issues manually |
 | `mstodo` | Marks task complete via MS Graph |
-| `ninja` | Sets `status_id=4` via Invoice Ninja API |
+| `ninja` | Sets the status to `NINJA_DONE_STATUS_ID` via Invoice Ninja API |
 | `reminders` | Calls `remctl complete <id>` |
 
 ---
@@ -319,6 +359,66 @@ zig build run-tw-gh -- --help           # run with args
 # Inspect raw JSON output before importing
 GH_TOKEN=xxx zig build run-tw-gh -- --repo owner/repo | jq .
 ```
+
+---
+
+## Home-manager module
+
+`homeModules.default` installs the adapters and wraps each one so its token is read from a file when it runs. No token goes into the environment or the Nix store.
+
+```nix
+# consumer flake
+imports = [ inputs.task-aggregator.homeModules.default ];
+
+programs.task-aggregator = {
+  enable = true;
+  github.tokenFile = config.sops.secrets."github/token".path;
+  ninja.tokenFile = config.sops.secrets."ninja/token".path;
+  mstodo.clientId = "<azure app registration id>";
+  ninja.doneStatusId = "<encoded id of your Done status>"; # writeback
+  # Scheduled import on THIS host only (Linux): task sync, tw-writeback,
+  # each command | task import, task sync.
+  sync = {
+    enable = true;
+    commands = [ "tw-gh --org myorg" "tw-ninja" ];
+    after = [ "sops-nix.service" ]; # unit that writes the token files
+  };
+  # Optional: taskchampion sync server as a user service (Linux).
+  taskchampion = {
+    enable = true;
+    listen = "127.0.0.1:10222";
+    allowClientIds = [ "<client id>" ];
+  };
+};
+```
+
+`tokenFile` options are plain strings, not Nix path literals, so the file is never copied into the store. `--help` and `--version` run without reading any token. `ninja.urlFile` reads `NINJA_URL` from a file when the endpoint is itself a secret. The module also installs `tw-writeback`.
+
+### Secrets with sops-nix
+
+The module does not depend on sops. Declare the secret in the consumer and pass its path:
+
+```nix
+sops.secrets = {
+  "github/token" = { };
+  "ninja/token" = { };
+};
+```
+
+Any file works (agenix, or a file you manage yourself). The sync server's client file for Taskwarrior itself is separate: keep it in sops as well, as in the consumer's `taskwarrior.nix`.
+
+## Checks
+
+`nix flake check` runs:
+
+| Check | What it covers |
+|---|---|
+| `tw-gh`, `tw-mstodo`, `tw-outlook-cal`, `tw-ninja` | each adapter builds in Debug |
+| `twsync-unit-tests` | `zig build test` and every `test-<adapter>` step |
+| `e2e-taskwarrior-import` | the Taskwarrior behaviour the adapters rely on: numeric `ninja_secs`, `source_id` lookup (including completed tasks), annotation replacement, import replacing the whole task, a pending import reopening a completed task, no duplicates on re-sync, and empty array clearing annotations |
+| `hm-module` | the module evaluates, wrappers read token files and export `NINJA_DONE_STATUS_ID`, `tw-writeback` is installed, the import timer and sync script are defined, the taskchampion service is defined |
+
+Live API calls (GitHub, Microsoft Graph, Invoice Ninja) are not in the checks. They need real tokens.
 
 ---
 

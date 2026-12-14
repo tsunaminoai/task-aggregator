@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Write completions made in Taskwarrior back to their source systems.
+#
+# Run this on the one host that imports (it holds the credentials), after
+# `task sync`. A task completed on any host reaches it through taskchampion
+# sync, so no per-host hook or per-host credentials are needed.
+#
+# Picks completed tasks from a source with writeback and no `wb` value yet,
+# calls the adapter's completion command, and marks success with wb:done.
+# A failure is reported and retried on the next run. Exits 1 if any failed.
+set -u
+
+rc=0
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  uuid=$(jq -r '.uuid' <<<"$line")
+  src=$(jq -r '.source // empty' <<<"$line")
+  sid=$(jq -r '.source_id // empty' <<<"$line")
+  [ -n "$sid" ] || continue
+
+  case "$src" in
+    mstodo) cmd=(tw-mstodo --writeback-complete "$sid") ;;
+    ninja) cmd=(tw-ninja --complete "$sid") ;;
+    reminders) cmd=(tw-reminders --complete "$sid") ;;
+    *) continue ;; # github and outlook have no writeback
+  esac
+
+  if "${cmd[@]}" </dev/null; then
+    task rc.verbose=nothing rc.confirmation=off "$uuid" modify wb:done </dev/null >/dev/null
+    echo "tw-writeback: $src $sid completed at source"
+  else
+    echo "tw-writeback: $src $sid failed; will retry" >&2
+    rc=1
+  fi
+done < <(task rc.verbose=nothing rc.json.array=off \
+  status:completed '(' source:mstodo or source:ninja or source:reminders ')' wb: export)
+
+exit "$rc"

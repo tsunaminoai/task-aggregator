@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const dedup = @import("dedup.zig");
 pub const importer = @import("importer.zig");
+pub const graph = @import("graph.zig");
 
 pub const Status = enum { pending, completed, deleted, waiting, recurring };
 pub const Priority = enum { H, M, L };
@@ -27,6 +28,10 @@ pub const Task = struct {
     source_id: ?[]const u8 = null,
     source_url: ?[]const u8 = null,
     gh_repo: ?[]const u8 = null,
+    // tw-ninja billing fields: total logged seconds across closed time_log entries,
+    // and the Invoice Ninja client name.
+    ninja_secs: ?i64 = null,
+    client: ?[]const u8 = null,
 
     pub fn toJson(self: Task, allocator: std.mem.Allocator) ![]u8 {
         return std.json.Stringify.valueAlloc(allocator, self, .{
@@ -41,6 +46,54 @@ pub const Task = struct {
         });
     }
 };
+
+/// Merge annotations for an existing task. `task import` replaces the whole
+/// annotation set, so the adapter must send back the user's own notes. Keeps
+/// every existing annotation whose text does not start with `owned_prefix`
+/// (the adapter's own, rewritten each run) and appends `fresh`.
+pub fn mergeAnnotations(
+    arena: std.mem.Allocator,
+    existing: []const Annotation,
+    owned_prefix: []const u8,
+    fresh: []const Annotation,
+) ![]Annotation {
+    var out: std.ArrayList(Annotation) = .empty;
+    for (existing) |a| {
+        if (!std.mem.startsWith(u8, a.description, owned_prefix)) try out.append(arena, a);
+    }
+    try out.appendSlice(arena, fresh);
+    return out.toOwnedSlice(arena);
+}
+
+/// "2024-01-02T03:04:05Z" (ISO 8601, UTC, as GitHub returns it) to
+/// "20240102T030405Z". Returns null for anything shorter or not UTC-shaped.
+pub fn isoToTimestamp(iso: []const u8) ?[16]u8 {
+    if (iso.len < 19 or iso[4] != '-' or iso[7] != '-' or iso[10] != 'T' or iso[13] != ':' or iso[16] != ':') return null;
+    var buf: [16]u8 = undefined;
+    @memcpy(buf[0..4], iso[0..4]);
+    @memcpy(buf[4..6], iso[5..7]);
+    @memcpy(buf[6..8], iso[8..10]);
+    buf[8] = 'T';
+    @memcpy(buf[9..11], iso[11..13]);
+    @memcpy(buf[11..13], iso[14..16]);
+    @memcpy(buf[13..15], iso[17..19]);
+    buf[15] = 'Z';
+    for (buf, 0..) |c, i| {
+        if (i == 8 or i == 15) continue;
+        if (!std.ascii.isDigit(c)) return null;
+    }
+    return buf;
+}
+
+/// The longest prefix of `s` that is at most `max` bytes and does not split a
+/// UTF-8 sequence.
+pub fn truncateUtf8(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var end = max;
+    // Back up over continuation bytes (10xxxxxx) to a sequence start.
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
 
 /// Convert Unix epoch seconds to Taskwarrior's "YYYYMMDDTHHmmssZ" format.
 pub fn formatTimestamp(epoch_secs: i64) [16]u8 {

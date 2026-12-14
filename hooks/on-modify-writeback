@@ -1,11 +1,16 @@
 #!/usr/bin/env sh
 # Taskwarrior on-modify hook: writes completions back to source systems.
-# MUST echo the modified task JSON as the first line of output.
+#
+# Prefer scripts/tw-writeback on the importing host: it needs credentials on one
+# machine only. This hook needs them on every host where you complete tasks.
+#
+# Taskwarrior rejects the modification when an on-modify hook exits non-zero,
+# so a writeback failure must never fail the hook: it only logs, and the task
+# is left without wb:done for tw-writeback to retry.
+# The first line of output MUST be the (possibly amended) task JSON.
 
 read -r original
 read -r modified
-
-printf '%s\n' "$modified"   # Always pass through first
 
 orig_status=$(printf '%s' "$original" | jq -r '.status')
 new_status=$(printf '%s'  "$modified" | jq -r '.status')
@@ -14,12 +19,20 @@ if [ "$orig_status" != "completed" ] && [ "$new_status" = "completed" ]; then
   source=$(printf '%s' "$modified" | jq -r '.source // empty')
   sid=$(printf '%s'    "$modified" | jq -r '.source_id // empty')
 
-  [ -z "$sid" ] && exit 0
-
-  case "$source" in
-    mstodo)    tw-mstodo    --writeback-complete "$sid" ;;
-    reminders) tw-reminders --complete "$sid" ;;
-    ninja)     tw-ninja     --complete "$sid" ;;
-    github)    : ;; # Intentionally no writeback — close GH issues manually
-  esac
+  if [ -n "$sid" ]; then
+    ok=skip
+    case "$source" in
+      mstodo)    tw-mstodo    --writeback-complete "$sid" >&2 && ok=yes || ok=no ;;
+      reminders) tw-reminders --complete "$sid" >&2 && ok=yes || ok=no ;;
+      ninja)     tw-ninja     --complete "$sid" >&2 && ok=yes || ok=no ;;
+      *)         : ;; # github, outlook: no writeback
+    esac
+    case "$ok" in
+      yes) modified=$(printf '%s' "$modified" | jq -c '.wb = "done"') ;;
+      no)  echo "writeback for $source $sid failed; tw-writeback will retry" >&2 ;;
+    esac
+  fi
 fi
+
+printf '%s\n' "$modified"
+exit 0

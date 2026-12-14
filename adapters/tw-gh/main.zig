@@ -200,7 +200,12 @@ const GithubIssue = struct {
     milestone: ?struct { due_on: ?[]const u8 = null } = null,
     state: []const u8,
     pull_request: ?struct { url: ?[]const u8 = null } = null,
+    created_at: ?[]const u8 = null,
 };
+
+/// Annotations starting with this are owned by tw-gh and rewritten each run.
+const GH_PREFIX = "gh: ";
+const GH_SNIPPET_MAX = 200;
 
 fn fetchIssues(
     allocator: std.mem.Allocator,
@@ -300,11 +305,20 @@ fn emitIssue(
     const source_id = try std.fmt.allocPrint(allocator, "{s}#{d}", .{ repo, issue.number });
     defer allocator.free(source_id);
 
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, source_id) catch |err| {
+    var existing = tw.dedup.findExisting(allocator, io, source_id) catch |err| {
         try stderr.print("tw-gh: dedup error for {s}: {s}\n", .{ source_id, @errorName(err) });
         return;
     };
-    defer if (existing_uuid) |u| allocator.free(u);
+    defer if (existing) |*e| e.deinit();
+    // Completed or deleted in Taskwarrior: re-emitting would reopen it.
+    if (existing) |e| if (e.isClosed()) return;
+    const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
+    const existing_anns: []const tw.Annotation = if (existing) |e| e.annotations else &.{};
+
+    // Per-emit allocations below live in one arena.
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     // Build tags from labels, replacing spaces with _
     var tags_list: std.ArrayList([]const u8) = .empty;
@@ -317,23 +331,27 @@ fn emitIssue(
         try tags_list.append(allocator, tag);
     }
 
-    // Build annotation from first 200 chars of body
-    var annotations: ?[]tw.Annotation = null;
-    var ann_entry_str: ?[]u8 = null;
-    defer {
-        if (annotations) |a| allocator.free(a);
-        if (ann_entry_str) |e| allocator.free(e);
-    }
+    // Body snippet as a "gh: " annotation keyed on the issue's creation time, so
+    // it updates in place. task import replaces the whole annotation set, so the
+    // user's own notes are merged back in.
+    var fresh: []const tw.Annotation = &.{};
     const body_text = issue.body orelse "";
     if (body_text.len > 0) {
-        const snippet = body_text[0..@min(body_text.len, 200)];
-        const entry_ts = tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
-        const entry_str = try allocator.dupe(u8, &entry_ts);
-        ann_entry_str = entry_str; // keep alive until emit
-        const ann_slice = try allocator.alloc(tw.Annotation, 1);
-        ann_slice[0] = .{ .entry = entry_str, .description = snippet };
-        annotations = ann_slice;
+        const snippet = try arena.dupe(u8, tw.truncateUtf8(body_text, GH_SNIPPET_MAX));
+        for (snippet) |*c| {
+            if (c.* == '\n' or c.* == '\r') c.* = ' ';
+        }
+        const entry_ts = tw.isoToTimestamp(issue.created_at orelse "") orelse
+            tw.formatTimestamp(std.Io.Timestamp.now(io, .real).toSeconds());
+        const one = try arena.alloc(tw.Annotation, 1);
+        one[0] = .{
+            .entry = try arena.dupe(u8, &entry_ts),
+            .description = try std.fmt.allocPrint(arena, "{s}{s}", .{ GH_PREFIX, snippet }),
+        };
+        fresh = one;
     }
+    const merged = try tw.mergeAnnotations(arena, existing_anns, GH_PREFIX, fresh);
+    const annotations: ?[]tw.Annotation = if (merged.len > 0 or existing_anns.len > 0) merged else null;
 
     // Due date from milestone
     var due_str: ?[]const u8 = null;
@@ -362,7 +380,7 @@ fn emitIssue(
         .gh_repo = repo,
     };
 
-    try tw.importer.emit(allocator, stdout, t);
+    try tw.importer.emitOver(allocator, stdout, t, if (existing) |e| e.raw else null);
 }
 
 const HttpResult = struct {
