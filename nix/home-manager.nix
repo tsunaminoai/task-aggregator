@@ -55,8 +55,14 @@ let
       plain = { GH_API_URL = cfg.github.apiUrl; };
     };
     tw-ninja = {
-      files = { NINJA_TOKEN = cfg.ninja.tokenFile; };
-      plain = { NINJA_URL = cfg.ninja.url; };
+      files = {
+        NINJA_TOKEN = cfg.ninja.tokenFile;
+        NINJA_URL = cfg.ninja.urlFile;
+      };
+      plain = {
+        NINJA_URL = cfg.ninja.url;
+        NINJA_DONE_STATUS_ID = cfg.ninja.doneStatusId;
+      };
     };
     tw-mstodo = mstodoEnv;
     tw-outlook-cal = mstodoEnv;
@@ -91,6 +97,43 @@ let
       esac
       ${fileExports}${plainExports}exec ${cfg.package}/bin/${name} "$@"
     '';
+
+  wrappers = map mkWrapper cfg.adapters;
+
+  taskPackage =
+    if config.programs.taskwarrior.enable
+    then config.programs.taskwarrior.package
+    else pkgs.taskwarrior3;
+
+  # Completion writeback from the importing host. See scripts/tw-writeback.
+  writeback = pkgs.writeShellApplication {
+    name = "tw-writeback";
+    runtimeInputs = [ pkgs.jq taskPackage ];
+    text = builtins.readFile ../scripts/tw-writeback;
+  };
+
+  # One sync run: pull other hosts' changes, write completions back, import each
+  # source, push. A failed first `task sync` aborts: importing into a stale
+  # database risks reopening work finished elsewhere. Any later failure is
+  # reported in the exit status without stopping the other sources.
+  syncScript = pkgs.writeShellApplication {
+    name = "task-aggregator-sync";
+    runtimeInputs = [ taskPackage pkgs.jq writeback ] ++ wrappers;
+    text = ''
+      status=0
+      ${lib.optionalString cfg.sync.taskSync "task sync"}
+      tw-writeback || status=1
+      ${lib.concatMapStrings (cmd: ''
+        echo "task-aggregator-sync: "${lib.escapeShellArg cmd} >&2
+        if ! { ${cmd}; } | task import; then
+          echo "task-aggregator-sync: failed: "${lib.escapeShellArg cmd} >&2
+          status=1
+        fi
+      '') cfg.sync.commands}
+      ${lib.optionalString cfg.sync.taskSync "task sync || status=1"}
+      exit "$status"
+    '';
+  };
 in
 {
   options.programs.task-aggregator = {
@@ -117,12 +160,47 @@ in
     ninja = {
       tokenFile = pathOpt "File containing the Invoice Ninja API token. Read by tw-ninja.";
       url = strOpt "Invoice Ninja base URL, without trailing slash (NINJA_URL). Default: https://invoicing.co.";
+      urlFile = pathOpt "File containing the Invoice Ninja base URL, for when the endpoint is itself a secret. Exclusive with url.";
+      doneStatusId = strOpt "Encoded id of the Invoice Ninja task status that means done (NINJA_DONE_STATUS_ID). Needed by `tw-ninja --complete` (writeback).";
     };
 
     mstodo = {
       clientId = strOpt "Azure app registration client ID (MSTODO_CLIENT_ID). Used by tw-mstodo and tw-outlook-cal.";
       tenantId = strOpt "Azure tenant (MSTODO_TENANT_ID). Default: consumers.";
       tokenFile = strOpt "Where the OAuth token is stored (MSTODO_TOKEN_FILE). Default: ~/.config/tw-mstodo/token.json. Written by `tw-mstodo --auth`.";
+    };
+
+    sync = {
+      enable = lib.mkEnableOption ''
+        a scheduled import (systemd user service and timer, Linux only).
+        Enable it on ONE host: adapters dedupe against the local database only,
+        so two hosts importing between syncs create duplicate tasks'';
+
+      commands = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "tw-gh --org myorg" "tw-mstodo --all-lists" ];
+        description = "Adapter invocations, each piped into `task import`. Shell syntax.";
+      };
+
+      onCalendar = lib.mkOption {
+        type = lib.types.str;
+        default = "*:0/30";
+        description = "systemd OnCalendar expression for the timer.";
+      };
+
+      taskSync = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run `task sync` before and after the import (taskchampion).";
+      };
+
+      after = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "sops-nix.service" ];
+        description = "User units the sync service waits for, such as the one that writes the token files.";
+      };
     };
 
     taskchampion = {
@@ -167,10 +245,44 @@ in
           assertion = !cfg.taskchampion.enable || isLinux;
           message = "programs.task-aggregator.taskchampion: the sync server service is only configured on Linux.";
         }
+        {
+          assertion = !cfg.sync.enable || isLinux;
+          message = "programs.task-aggregator.sync: the scheduled import is only configured on Linux.";
+        }
+        {
+          assertion = cfg.ninja.url == null || cfg.ninja.urlFile == null;
+          message = "programs.task-aggregator.ninja: set url or urlFile, not both.";
+        }
       ];
 
-      home.packages = map mkWrapper cfg.adapters;
+      home.packages = wrappers ++ [ writeback ];
     }
+
+    (lib.mkIf (cfg.sync.enable && isLinux) {
+      home.packages = [ syncScript ];
+
+      systemd.user.services.task-aggregator-sync = {
+        Unit = {
+          Description = "Import external tasks into Taskwarrior (task-aggregator)";
+          After = cfg.sync.after;
+          Wants = cfg.sync.after;
+        };
+        Service = {
+          Type = "oneshot";
+          ExecStart = "${syncScript}/bin/task-aggregator-sync";
+        };
+      };
+
+      systemd.user.timers.task-aggregator-sync = {
+        Unit.Description = "Scheduled task-aggregator import";
+        Timer = {
+          OnCalendar = cfg.sync.onCalendar;
+          Persistent = true;
+          RandomizedDelaySec = "2m";
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+    })
 
     (lib.mkIf (cfg.taskchampion.enable && isLinux) {
       systemd.user.services.taskchampion-sync-server = {

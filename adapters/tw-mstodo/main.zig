@@ -401,12 +401,15 @@ fn emitMsTask(
     stderr: *std.Io.Writer,
 ) !void {
     // A failed lookup must stop the run. Emitting anyway would create a duplicate.
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, ms_task.id) catch |err| {
+    var existing = tw.dedup.findExisting(allocator, io, ms_task.id) catch |err| {
         try stderr.print("tw-mstodo: dedup error: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return err;
     };
-    defer if (existing_uuid) |u| allocator.free(u);
+    defer if (existing) |*e| e.deinit();
+    // Completed or deleted in Taskwarrior: re-emitting would reopen it.
+    if (existing) |e| if (e.isClosed()) return;
+    const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
 
     const priority: ?tw.Priority = if (ms_task.importance) |imp| blk: {
         if (std.mem.eql(u8, imp, "high")) break :blk .H;
@@ -438,7 +441,7 @@ fn emitMsTask(
         .source_url = ms_task.webLink,
     };
 
-    try tw.importer.emit(allocator, stdout, t);
+    try tw.importer.emitOver(allocator, stdout, t, if (existing) |e| e.raw else null);
 }
 
 /// Marks a task complete. A task id is only unique within its list, and the

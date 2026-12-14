@@ -197,6 +197,20 @@
               [ "$(get '.[0].annotations | length')" = 2 ] || fail "edited block duplicated"
               [ "$(get '[.[0].annotations[].description] | index("ninja: edited block") != null')" = true ] || fail "edited block not updated"
 
+              # 3b. Import replaces the WHOLE task: a field the import omits is dropped.
+              # importer.emitOver exists because of this (user tags would be wiped).
+              task "$uuid" modify +mytag >/dev/null
+              echo "{\"uuid\":\"$uuid\",\"description\":\"invoice work\",\"status\":\"pending\",\"source\":\"ninja\",\"source_id\":\"ninja-42\",\"annotations\":[{\"entry\":\"20230101T000000Z\",\"description\":\"my own note\"},{\"entry\":\"20231114T221320Z\",\"description\":\"ninja: edited block\"}]}" | task import >/dev/null
+              [ "$(get '(.[0].tags // []) | index("mytag") == null')" = true ] || fail "import kept an omitted field; emitOver may be unnecessary"
+
+              # 3c. source_id lookup finds completed tasks, and importing one with
+              # status pending reopens it. Adapters must skip closed matches.
+              task "$uuid" done >/dev/null
+              [ "$(count)" = 1 ] || fail "completed task not found by source_id"
+              [ "$(get '.[0].status')" = completed ] || fail "expected completed"
+              echo "{\"uuid\":\"$uuid\",\"description\":\"invoice work\",\"status\":\"pending\",\"source\":\"ninja\",\"source_id\":\"ninja-42\"}" | task import >/dev/null
+              [ "$(get '.[0].status')" = pending ] || fail "pending import did not reopen; the closed-skip may be unnecessary"
+
               # 4. Import replaces the whole set: an empty array clears annotations.
               echo "{\"uuid\":\"$uuid\",\"description\":\"invoice work\",\"status\":\"pending\",\"source\":\"ninja\",\"source_id\":\"ninja-42\",\"annotations\":[]}" | task import >/dev/null
               [ "$(get '(.[0].annotations // []) | length')" = 0 ] || fail "empty array did not clear annotations"
@@ -224,9 +238,15 @@
                   ninja = {
                     tokenFile = "${pkgs.writeText "ninja-token" "not-a-secret"}";
                     url = "http://127.0.0.1:9";
+                    doneStatusId = "ci-done-status";
                   };
                   mstodo.clientId = "ci-client";
                   taskchampion.enable = pkgs.stdenv.hostPlatform.isLinux;
+                  sync = {
+                    enable = pkgs.stdenv.hostPlatform.isLinux;
+                    commands = [ "tw-gh --repo a/b" ];
+                    after = [ "sops-nix.service" ];
+                  };
                 };
               }
             ];
@@ -239,12 +259,21 @@
             $bin/tw-gh --help >/dev/null
             # The gh token file does not exist, so tw-gh must fail on a data command.
             if $bin/tw-gh --repo a/b 2>/dev/null; then echo "tw-gh ran without its token file" >&2; exit 1; fi
+            test -x $bin/tw-writeback || { echo "tw-writeback missing" >&2; exit 1; }
+            grep -q "NINJA_DONE_STATUS_ID=ci-done-status" $(readlink -f $bin/tw-ninja) || { echo "tw-ninja wrapper does not export NINJA_DONE_STATUS_ID" >&2; exit 1; }
             # ninja's token file exists: the wrapper must read it, so the failure is
             # the connection, not "NINJA_TOKEN ... required".
             if $bin/tw-ninja 2>err; then echo "tw-ninja unexpectedly succeeded" >&2; exit 1; fi
             if grep -q "NINJA_TOKEN environment variable is required" err; then echo "wrapper did not export NINJA_TOKEN" >&2; exit 1; fi
             ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               grep -q -- "--listen" ${pkgs.writeText "exec-start" (lib.concatStringsSep " " (lib.toList hmEval.config.systemd.user.services.taskchampion-sync-server.Service.ExecStart))}
+              # Scheduled import: timer present, service runs the sync script, which
+              # imports the configured command and runs writeback.
+              test "${hmEval.config.systemd.user.timers.task-aggregator-sync.Timer.OnCalendar}" = "*:0/30"
+              sync=${lib.head (lib.toList hmEval.config.systemd.user.services.task-aggregator-sync.Service.ExecStart)}
+              grep -q "tw-gh --repo a/b" $sync
+              grep -q "tw-writeback" $sync
+              test -x $bin/task-aggregator-sync
             ''}
             touch $out
           '';

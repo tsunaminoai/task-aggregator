@@ -225,12 +225,15 @@ fn emitEvent(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, event.id) catch |err| {
+    var existing = tw.dedup.findExisting(allocator, io, event.id) catch |err| {
         try stderr.print("tw-outlook-cal: dedup error: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return err;
     };
-    defer if (existing_uuid) |u| allocator.free(u);
+    defer if (existing) |*e| e.deinit();
+    // Completed or deleted in Taskwarrior: re-emitting would reopen it.
+    if (existing) |e| if (e.isClosed()) return;
+    const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
 
     // Convert event start to TW timestamp
     const start_dt = event.start.dateTime;
@@ -291,7 +294,7 @@ fn emitEvent(
         .source_url = event.webLink,
     };
 
-    try tw.importer.emit(allocator, stdout, t);
+    try tw.importer.emitOver(allocator, stdout, t, if (existing) |e| e.raw else null);
 }
 
 /// Convert "YYYYMMDDTHHmmssZ" to "YYYY-MM-DDTHH:mm:ss.000Z"

@@ -206,3 +206,115 @@ test "importer.emit: produces valid JSON line" {
     const parsed = try tw.Task.fromJson(arena.allocator(), trimmed);
     try std.testing.expectEqualStrings("emit test", parsed.description);
 }
+
+// ---------------------------------------------------------------------------
+// dedup.pickMatch: which exported task a source_id maps to
+// ---------------------------------------------------------------------------
+
+test "dedup.pickMatch: empty output is no match" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try tw.dedup.pickMatch(arena.allocator(), "")) == null);
+    try std.testing.expect((try tw.dedup.pickMatch(arena.allocator(), "[]")) == null);
+}
+
+test "dedup.pickMatch: a completed task is returned as closed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out =
+        \\{"description":"done","status":"completed","uuid":"aaaa","source_id":"x"}
+    ;
+    const t = (try tw.dedup.pickMatch(arena.allocator(), out)).?.task;
+    try std.testing.expectEqual(tw.Status.completed, t.status);
+    try std.testing.expectEqualStrings("aaaa", t.uuid.?);
+}
+
+test "dedup.pickMatch: an open task wins over an earlier closed one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out =
+        \\{"description":"old","status":"deleted","uuid":"aaaa","source_id":"x"}
+        \\{"description":"live","status":"pending","uuid":"bbbb","source_id":"x"}
+    ;
+    const m = (try tw.dedup.pickMatch(arena.allocator(), out)).?;
+    try std.testing.expectEqual(tw.Status.pending, m.task.status);
+    try std.testing.expectEqualStrings("bbbb", m.task.uuid.?);
+    try std.testing.expect(std.mem.indexOf(u8, m.line, "\"live\"") != null);
+}
+
+test "dedup.pickMatch: numeric UDA exported as float parses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out =
+        \\{"description":"w","status":"pending","uuid":"cccc","ninja_secs":3600.000000}
+    ;
+    const t = (try tw.dedup.pickMatch(arena.allocator(), out)).?.task;
+    try std.testing.expectEqual(@as(?i64, 3600), t.ninja_secs);
+}
+
+test "dedup.pickMatch: unparseable output is an error, not a miss" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(tw.dedup.FindError.TaskExportParseFailed, tw.dedup.pickMatch(arena.allocator(), "not json"));
+}
+
+// ---------------------------------------------------------------------------
+// annotation helpers
+// ---------------------------------------------------------------------------
+
+test "mergeAnnotations: keeps user notes, replaces owned ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const existing = [_]tw.Annotation{
+        .{ .entry = "20230101T000000Z", .description = "my own note" },
+        .{ .entry = "20230102T000000Z", .description = "gh: old snippet" },
+    };
+    const fresh = [_]tw.Annotation{
+        .{ .entry = "20230102T000000Z", .description = "gh: new snippet" },
+    };
+    const merged = try tw.mergeAnnotations(arena.allocator(), &existing, "gh: ", &fresh);
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    try std.testing.expectEqualStrings("my own note", merged[0].description);
+    try std.testing.expectEqualStrings("gh: new snippet", merged[1].description);
+}
+
+test "isoToTimestamp: GitHub created_at" {
+    const ts = tw.isoToTimestamp("2024-01-02T03:04:05Z").?;
+    try std.testing.expectEqualStrings("20240102T030405Z", &ts);
+    try std.testing.expect(tw.isoToTimestamp("2024-01-02") == null);
+    try std.testing.expect(tw.isoToTimestamp("2024-0x-02T03:04:05Z") == null);
+}
+
+test "truncateUtf8: does not split a multi-byte sequence" {
+    // "é" is 2 bytes (C3 A9); cutting at 2 would split it.
+    try std.testing.expectEqualStrings("a", tw.truncateUtf8("aé", 2));
+    try std.testing.expectEqualStrings("aé", tw.truncateUtf8("aé", 3));
+    try std.testing.expectEqualStrings("abc", tw.truncateUtf8("abc", 10));
+}
+
+// ---------------------------------------------------------------------------
+// importer.mergeJson: user fields survive an import
+// ---------------------------------------------------------------------------
+
+test "importer.mergeJson: keeps user fields, adapter fields win, tags union" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const existing =
+        \\{"id":3,"urgency":5.1,"uuid":"u1","description":"old title","status":"pending","tags":["today","bug"],"scheduled":"20260101T000000Z","depends":["u2"],"annotations":[{"entry":"20250101T000000Z","description":"my note"}]}
+    ;
+    const t = tw.Task{ .uuid = "u1", .description = "new title", .tags = @constCast(&[_][]const u8{ "bug", "p1" }), .source = "github" };
+    const new_json = try t.toJson(arena.allocator());
+    const merged = try tw.importer.mergeJson(arena.allocator(), existing, new_json);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), merged, .{});
+    const o = v.object;
+    try std.testing.expect(o.get("id") == null);
+    try std.testing.expect(o.get("urgency") == null);
+    try std.testing.expectEqualStrings("new title", o.get("description").?.string);
+    try std.testing.expectEqualStrings("20260101T000000Z", o.get("scheduled").?.string);
+    try std.testing.expectEqual(@as(usize, 1), o.get("depends").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), o.get("annotations").?.array.items.len);
+    const tags = o.get("tags").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), tags.len);
+    try std.testing.expectEqualStrings("today", tags[0].string);
+    try std.testing.expectEqualStrings("p1", tags[2].string);
+}

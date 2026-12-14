@@ -242,11 +242,14 @@ fn emitReminder(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const existing_uuid = tw.dedup.findExistingUuid(allocator, io, rem.id) catch |err| {
+    var existing = tw.dedup.findExisting(allocator, io, rem.id) catch |err| {
         stderr.print("tw-reminders: dedup error: {s}\n", .{@errorName(err)}) catch {};
         return;
     };
-    defer if (existing_uuid) |u| allocator.free(u);
+    defer if (existing) |*e| e.deinit();
+    // Completed or deleted in Taskwarrior: re-emitting would reopen it.
+    if (existing) |e| if (e.isClosed()) return;
+    const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
 
     var due_str: ?[]const u8 = null;
     defer if (due_str) |d| allocator.free(d);
@@ -282,7 +285,7 @@ fn emitReminder(
         .source_id = rem.id,
     };
 
-    try tw.importer.emit(allocator, stdout, t);
+    try tw.importer.emitOver(allocator, stdout, t, if (existing) |e| e.raw else null);
 }
 
 fn markCompleteRemctl(
@@ -341,8 +344,10 @@ fn fetchRemindersAppleScript(
         const rid = trimmed[0..tab];
         const title = trimmed[tab + 1 ..];
 
-        const existing_uuid = tw.dedup.findExistingUuid(allocator, io, rid) catch continue;
-        defer if (existing_uuid) |u| allocator.free(u);
+        var existing = tw.dedup.findExisting(allocator, io, rid) catch continue;
+        defer if (existing) |*e| e.deinit();
+        if (existing) |e| if (e.isClosed()) continue;
+        const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
 
         const t = tw.Task{
             .uuid = existing_uuid,
@@ -350,6 +355,6 @@ fn fetchRemindersAppleScript(
             .source = "reminders",
             .source_id = rid,
         };
-        tw.importer.emit(allocator, stdout, t) catch {};
+        tw.importer.emitOver(allocator, stdout, t, if (existing) |e| e.raw else null) catch {};
     }
 }

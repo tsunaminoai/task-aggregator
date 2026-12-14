@@ -276,6 +276,8 @@ fn emitNinjaTask(
         return;
     };
     defer if (existing) |*e| e.deinit();
+    // Completed or deleted in Taskwarrior: re-emitting would reopen it.
+    if (existing) |e| if (e.isClosed()) return;
     const existing_uuid: ?[]const u8 = if (existing) |e| e.uuid else null;
     const existing_anns: []const tw.Annotation = if (existing) |e| e.annotations else &.{};
 
@@ -315,7 +317,7 @@ fn emitNinjaTask(
         .ninja_secs = logged,
     };
 
-    try tw.importer.emit(allocator, stdout, t);
+    try tw.importer.emitOver(allocator, stdout, t, if (existing) |e| e.raw else null);
 }
 
 /// Annotation descriptions written by this adapter start with this prefix.
