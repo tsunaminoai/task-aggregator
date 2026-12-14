@@ -75,6 +75,11 @@
                 then pkgs.lib.platforms.darwin
                 else pkgs.lib.platforms.unix;
             };
+            # Point zig2nix at the in-tree zon, not "${src}/build.zig.zon": it
+            # calls pathExists on it at eval time, and `nix flake check --no-build`
+            # never adds buildSrc to the store, so on an empty store (CI) that
+            # read fails with "path '...-source' is not valid".
+            zigBuildZon = ./build.zig.zon;
             zigBuildZonLock = zonLock;
           };
       in {
